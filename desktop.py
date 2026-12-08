@@ -25,6 +25,7 @@ from quickclip import (
     WeaponReference, clip_preview_frames, filter_recording_dates, make_weapon_reference, recognize_weapon,
     recording_date, MontageStyle, TRANSITIONS, VERTICAL_MODES, matches_weapons, parse_weapon_filter, settings_path,
     load_presets, merge_weapon_references, preview_command, kill_children,
+    add_long_shot_lead, clip_packets, find_duplicates, has_details, is_highlight, trim_overlaps,
 )
 from scan_review import SavedScan
 
@@ -94,6 +95,9 @@ class Desktop:
         self.feed_window = None
         self.feed_playback = None
         self.kept = set()
+        # The last tick button used during a scan also decides for replays still to come.
+        self.keep_rule = None
+        self.clip_hashes = {}
         self.messages = Queue()
         self.status = tk.StringVar(value="Open an OBS recording or folder to get started.")
         self.filename = tk.StringVar(value="No input selected")
@@ -102,6 +106,7 @@ class Desktop:
         self.to_date = tk.StringVar()
         self.date_range_label = tk.StringVar(value="No recording dates available")
         self.keep_count = tk.StringVar()
+        self.long_shot_lead = tk.StringVar(value="1")
         self.score_enabled = tk.BooleanVar()
         self.player = tk.StringVar()
         self.score = tk.StringVar(value=DEFAULT_SCORE)
@@ -187,6 +192,7 @@ class Desktop:
             ("Montage transition", self.montage_transition, 9, 0),
             ("Vertical for TikTok", self.montage_vertical, 9, 2),
             ("Only weapons (e.g. Rocket)", self.only_weapons, 11, 0),
+            ("Extra before vehicle/rocket (s)", ttk.Entry(settings, textvariable=self.long_shot_lead, width=8), 12, 0),
         )
         for label, field, row, column in settings_fields:
             ttk.Label(settings, text=label).grid(row=row, column=column, sticky="w", padx=(0, 8))
@@ -238,7 +244,7 @@ class Desktop:
 
         review = ttk.PanedWindow(body, orient="horizontal")
         results = ttk.Frame(review)
-        results.rowconfigure(0, weight=1)
+        results.rowconfigure(1, weight=1)
         results.columnconfigure(0, weight=1)
         self.result_columns = ("source", "start", "end", "audio", "reasons", "details", "awards")
         self.table = ttk.Treeview(results, columns=("keep", *self.result_columns),
@@ -254,9 +260,23 @@ class Desktop:
         scrollbar = ttk.Scrollbar(results, orient="vertical", command=self.table.yview)
         horizontal = ttk.Scrollbar(results, orient="horizontal", command=self.table.xview)
         self.table.configure(yscrollcommand=scrollbar.set, xscrollcommand=horizontal.set)
-        scrollbar.grid(row=0, column=1, sticky="ns")
-        horizontal.grid(row=1, column=0, sticky="ew")
-        self.table.grid(row=0, column=0, sticky="nsew")
+        self.tick_row = ttk.Frame(results)
+        ttk.Label(self.tick_row, text="Tick:").pack(side="left", padx=(0, 5))
+        self.tick_buttons = [
+            ttk.Button(self.tick_row, text=text, command=command) for text, command in (
+                ("All", lambda: self.tick_clips(lambda _: True)),
+                ("None", lambda: self.tick_clips(lambda _: False)),
+                ("Targets + headshots", lambda: self.tick_clips(is_highlight)),
+                ("Any weapon, target or award", lambda: self.tick_clips(has_details)),
+            )]
+        self.duplicates_button = ttk.Button(self.tick_row, text="Untick duplicates", command=self.untick_duplicates)
+        for button in (*self.tick_buttons, self.duplicates_button):
+            button.pack(side="left", padx=(0, 5))
+        self.tick_row.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 4))
+        self.tick_row.grid_remove()
+        scrollbar.grid(row=1, column=1, sticky="ns")
+        horizontal.grid(row=2, column=0, sticky="ew")
+        self.table.grid(row=1, column=0, sticky="nsew")
         self.table.bind("<<TreeviewSelect>>", self.select_clip)
         self.table.bind("<Button-1>", self.click_keep)
         self.table.bind("<Double-1>", self.double_click)
@@ -315,6 +335,7 @@ class Desktop:
         self.settings_warning_shown = False
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.load_settings()
+        self.long_shot_lead.trace_add("write", self.show_clip_starts)
         self.buttons()
         self.poll_task = root.after(100, self.poll)
 
@@ -343,7 +364,7 @@ class Desktop:
                 field.insert(0, values[key])
         for key, field in (("player", self.player), ("score", self.score), ("feed_region", self.feed_region),
                            ("feed_divider", self.feed_divider), ("from_date", self.from_date),
-                           ("to_date", self.to_date)):
+                           ("to_date", self.to_date), ("long_shot_lead", self.long_shot_lead)):
             if isinstance(values.get(key), str):
                 field.set(values[key])
         self.score_enabled.set(values.get("score_enabled") is True)
@@ -396,6 +417,7 @@ class Desktop:
                       montage_transition=self.montage_transition.get(), montage_vertical=self.montage_vertical.get(),
                       slowmo_multikills=self.slowmo_multikills.get(), mic_at_kills=self.mic_at_kills.get(),
                       from_date=self.from_date.get(), to_date=self.to_date.get(),
+                      long_shot_lead=self.long_shot_lead.get(),
                       radeon_encode=self.radeon_encode.get(), radeon_decode=self.radeon_decode.get())
         if self.skull_reference is not None:
             values["skull_reference"] = asdict(self.skull_reference)
@@ -481,6 +503,9 @@ class Desktop:
         self.feed_button.configure(state="normal" if self.feed_results else "disabled")
         self.export_button.configure(state="normal" if ready else "disabled")
         self.build_button.configure(state="normal" if self.kept and not self.busy else "disabled")
+        for button in self.tick_buttons:
+            button.configure(state="normal" if self.clips and (not self.busy or self.montage_scanning) else "disabled")
+        self.duplicates_button.configure(state="normal" if len(self.kept) > 1 and not self.busy else "disabled")
         directory = self.output or self.default_output
         self.resume_button.configure(state="normal" if not self.busy and latest_montage_job(directory) else "disabled")
         saved = self.saved_scan
@@ -528,8 +553,10 @@ class Desktop:
                     self.completed_files += 1
                     self.feed_results.append(value)
                     self.append_candidates(value)
+                    rejected = ([position for position, clip in enumerate(value.clips) if not self.keep_rule(clip)]
+                                if self.keep_rule else ())
                     try:
-                        self.saved_scan.save_result(value)
+                        self.saved_scan.save_result(value, rejected)
                     except OSError as error:
                         self.warn_review_save(error)
                     self.update_keep_count()
@@ -569,16 +596,19 @@ class Desktop:
         self.clips = []
         self.feed_results.clear()
         self.kept.clear()
+        self.keep_rule = None
         self.montage_review = montage
         self.reviewing_saved_scan = False
         self.keep_count.set("")
         self.table.delete(*self.table.get_children())
         if montage:
             self.table.configure(displaycolumns=("keep", *self.result_columns))
+            self.tick_row.grid()
             self.export_button.pack_forget()
             self.build_button.pack(side="right", before=self.keep_label)
         else:
             self.table.configure(displaycolumns=self.result_columns)
+            self.tick_row.grid_remove()
             self.build_button.pack_forget()
             self.export_button.pack(side="right", before=self.keep_label)
 
@@ -607,19 +637,83 @@ class Desktop:
         if self.busy and not self.montage_scanning:
             return
         index = int(row)
-        if index in self.kept:
-            self.kept.remove(index)
-        else:
-            self.kept.add(index)
-        self.table.set(row, "keep", "☑" if index in self.kept else "☐")
+        self.set_kept({index: index not in self.kept})
+
+    def tick_clips(self, rule):
+        """Tick exactly the clips that match a rule, and untick the rest."""
+        if self.montage_scanning:
+            self.keep_rule = rule
+        self.set_kept({index: rule(clip) for index, (_, clip) in enumerate(self.clips)})
+
+    def set_kept(self, choices):
+        for index, keep in choices.items():
+            (self.kept.add if keep else self.kept.discard)(index)
+            self.table.set(str(index), "keep", "☑" if keep else "☐")
         if self.reviewing_saved_scan:
-            source, clip = self.clips[index]
             try:
-                self.saved_scan.update_choice(source, clip, index in self.kept)
+                self.saved_scan.update_choices((*self.clips[index], keep) for index, keep in choices.items())
             except (KeyError, OSError) as error:
                 self.warn_review_save(error)
         self.update_keep_count()
         self.buttons()
+
+    def untick_duplicates(self):
+        """Among ticked clips, keep one of each that shows the same footage."""
+        indices = sorted(self.kept)
+        clips = [self.clips[index] for index in indices]
+
+        def operation():
+            unreadable = 0
+            packets = []
+            for number, (source, clip) in enumerate(clips, 1):
+                self.messages.put(("progress", f"Comparing clip {number} of {len(clips)}…"))
+                key = source, clip.start, clip.end
+                if key not in self.clip_hashes:
+                    try:
+                        self.clip_hashes[key] = clip_packets(source, clip)
+                    except (OSError, RuntimeError, ValueError):
+                        unreadable += 1
+                packets.append(self.clip_hashes.get(key, {}))
+            return find_duplicates(clips, packets), unreadable
+
+        def complete(value):
+            duplicates, unreadable = value
+            for position, original in duplicates.items():
+                source, clip = clips[original]
+                row = str(indices[position])
+                cues = self.table.set(row, "reasons").split(" · Same as ")[0]
+                self.table.set(row, "reasons", f"{cues} · Same as {source.name} {clock(self.final_clip(clip).start)}")
+            self.set_kept({indices[position]: False for position in duplicates})
+            status = (f"Unticked {len(duplicates)} duplicate clip(s). Detected by shows which clip each one repeats."
+                      if duplicates else "No ticked clips show the same footage.")
+            if unreadable:
+                status += f" {unreadable} clip(s) could not be read."
+            self.status.set(status)
+
+        self.work(operation, complete)
+
+    def read_long_shot_lead(self):
+        text = self.long_shot_lead.get().strip()
+        try:
+            extra = float(text or 0)
+        except ValueError:
+            extra = -1
+        if not 0 <= extra <= 60:
+            raise ValueError("Extra seconds before vehicle/rocket kills must be between 0 and 60.")
+        return extra
+
+    def final_clip(self, clip):
+        """The clip as it will be played and exported. self.clips keeps what the scan found."""
+        if not self.montage_review:
+            return clip
+        try:
+            return add_long_shot_lead(clip, self.read_long_shot_lead())
+        except ValueError:
+            return clip
+
+    def show_clip_starts(self, *_):
+        for index, (_, clip) in enumerate(self.clips):
+            self.table.set(str(index), "start", clock(self.final_clip(clip).start))
 
     def update_keep_count(self):
         count = f"{len(self.kept)} of {len(self.clips)} clips kept"
@@ -752,6 +846,7 @@ class Desktop:
             self.preview_title.set("Select a clip to see its frames")
             return
         source, clip = self.clips[int(selected[0])]
+        clip = self.final_clip(clip)
         self.preview_title.set(f"{source.name}\n{clock(clip.start)}–{clock(clip.end)}")
         self.thumbnail_labels[0].configure(text="Loading frames…")
         self.thumbnail_task = self.root.after(150, self.load_thumbnails, self.thumbnail_version, source, clip)
@@ -1482,7 +1577,8 @@ class Desktop:
             index = len(self.clips)
             self.clips.append((result.source, clip))
             keep = (self.montage_review and position not in rejected
-                    and matches_weapons(clip, parse_weapon_filter(self.only_weapons.get())))
+                    and (self.keep_rule(clip) if self.keep_rule else
+                         matches_weapons(clip, parse_weapon_filter(self.only_weapons.get()))))
             if keep:
                 self.kept.add(index)
             tracks = result.audio_tracks
@@ -1491,7 +1587,8 @@ class Desktop:
             awards = [reason.removeprefix("Award: ") for reason in clip.reasons if reason.startswith("Award: ")]
             cues = [reason for reason in clip.reasons if reason not in details and not reason.startswith("Award: ")]
             self.table.insert("", "end", iid=str(index), values=(
-                ("☑" if keep else "☐") if self.montage_review else "", result.source.name, clock(clip.start),
+                ("☑" if keep else "☐") if self.montage_review else "", result.source.name,
+                clock(self.final_clip(clip).start),
                 clock(clip.end), audio, ", ".join(cues), ", ".join(details) or "Unknown", ", ".join(awards)))
         if self.montage_review and first == 0 and self.clips:
             self.table.selection_set("0")
@@ -1512,6 +1609,7 @@ class Desktop:
     def build_montage(self):
         try:
             audio_offset = self.read_audio_offset()
+            extra = self.read_long_shot_lead()
             mic_mix = self.mic_mix_track.get().strip()
             if mic_mix and (not re.fullmatch(r"[0-9]+", mic_mix) or int(mic_mix) < 1):
                 raise ValueError("Enter a positive mic track number for the montage mix, or leave it blank.")
@@ -1526,7 +1624,7 @@ class Desktop:
         if directory is None:
             return
         clips = [self.clips[index] for index in sorted(self.kept)]
-        candidates = [BatchResult(source, [clip for _, clip in group], [], [])
+        candidates = [BatchResult(source, trim_overlaps([add_long_shot_lead(clip, extra) for _, clip in group]), [], [])
                       for source, group in groupby(clips, key=lambda item: item[0])]
         output_format = self.montage_format.get().lower()
         self.start_montage_export(directory, lambda: save_montage_job(
@@ -1623,6 +1721,7 @@ class Desktop:
         if (self.busy and not self.montage_scanning) or not selected or not player:
             return
         source, clip = self.clips[int(selected[0])]
+        clip = self.final_clip(clip)
         if shutil.which("ffmpeg") is None:
             messagebox.showerror("QuickClip", "Install ffmpeg and add it to PATH.")
             return
