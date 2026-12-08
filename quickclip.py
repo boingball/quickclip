@@ -5,7 +5,7 @@ from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing, contextmanager, nullcontext
 import csv
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime
 from difflib import SequenceMatcher
 from fractions import Fraction
@@ -2194,6 +2194,109 @@ def clip_kills(clip):
         else:
             events.append((time, count, cues))
     return [(time - clip.start, count) for time, count, _ in events]
+
+
+def is_highlight(clip):
+    """A named target, such as a helicopter, or a headshot."""
+    return any(reason.startswith("Target: ") or reason.casefold() == "award: headshot" for reason in clip.reasons)
+
+
+def has_details(clip):
+    """Any named weapon, target or award."""
+    return any(reason.startswith(("Weapon: ", "Target: ", "Award: ")) for reason in clip.reasons)
+
+
+def is_long_shot(reason):
+    """Vehicle and rocket kills, where the shot can be fired well before the hit."""
+    return reason.startswith("Target: ") or reason.casefold() == "weapon: rocket"
+
+
+def add_long_shot_lead(clip, extra):
+    """Start a clip earlier when a vehicle or rocket kill in it needs a longer lead-in."""
+    if extra <= 0 or not any(map(is_long_shot, clip.reasons)):
+        return clip
+    start = clip.start - extra
+    if clip.cues:
+        # A clip starts its normal lead-in before the first cue. A later vehicle kill may
+        # already have enough footage ahead of it. Clips at the start of a file have no more.
+        lead = min(time for time, _ in clip.cues) - clip.start
+        start = min((time for time, reason in clip.cues if is_long_shot(reason)), default=clip.start + lead)
+        start -= lead + extra
+    return replace(clip, start=max(0, min(clip.start, start)))
+
+
+def trim_overlaps(clips):
+    """Trim longer lead-ins so one recording's clips, in time order, never repeat footage."""
+    trimmed = []
+    for clip in clips:
+        if trimmed and clip.start < trimmed[-1].end < clip.end:
+            clip = replace(clip, start=trimmed[-1].end)
+        trimmed.append(clip)
+    return trimmed
+
+
+# Smaller packets can be "nothing changed" frames, which look alike in unrelated recordings.
+DUPLICATE_PACKET_BYTES = 1000
+# Matching packets needed before two clips count as the same footage.
+DUPLICATE_PACKETS = 10
+
+
+def clip_packets(source, clip):
+    """Hashes of the clip's encoded pictures, with their times. Nothing is decoded."""
+    entries = ["ffprobe", "-v", "error", "-of", "json"]
+    start_time = json.loads(run([*entries, "-show_entries", "format=start_time", str(source)]))
+    try:
+        offset = float(start_time["format"]["start_time"])
+    except (KeyError, ValueError):
+        offset = 0
+    listing = json.loads(run([
+        *entries, "-select_streams", "V:0", "-show_data_hash", "md5",
+        "-read_intervals", f"{clip.start + offset:.3f}%{clip.end + offset:.3f}",
+        "-show_entries", "packet=pts_time,size,data_hash", str(source)]))
+    packets = {}
+    for packet in listing.get("packets", ()):
+        if "pts_time" in packet and "data_hash" in packet and int(packet["size"]) >= DUPLICATE_PACKET_BYTES:
+            # Reading starts at the keyframe before the clip, which is harmless extra to compare.
+            packets.setdefault(packet["data_hash"], float(packet["pts_time"]) - offset)
+    return packets
+
+
+def find_duplicates(clips, packets):
+    """Map each repeated clip's index to the index of the clip that already shows its kills.
+
+    clips holds (source, clip) pairs and packets the matching clip_packets() results. Copied
+    files and overlapping OBS replay saves contain the same encoded pictures, so equal packets
+    show both that the footage is the same and how far apart the two timelines are.
+    """
+    def kill_times(clip):
+        return ([time for time, reason in clip.cues if reason in KILL_CUES]
+                or [time for time, _ in clip.cues] or [(clip.start + clip.end) / 2])
+
+    def value(index):
+        clip = clips[index][1]
+        # Prefer the most footage, then the most details, then the earliest in the list.
+        return round((clip.end - clip.start) * 2), sum(map(is_long_shot, clip.reasons)), len(clip.reasons), -index
+
+    owners = {}
+    duplicates = {}
+    for index in sorted(range(len(clips)), key=value, reverse=True):
+        source, clip = clips[index]
+        offsets = {}
+        for digest, time in packets[index].items():
+            for other, other_time in owners.get(digest, ()):
+                offsets.setdefault(other, []).append(other_time - time)
+        for other, shifts in sorted(offsets.items()):
+            kept_source, kept = clips[other]
+            if kept_source == source or len(shifts) < DUPLICATE_PACKETS:
+                continue
+            shift = sorted(shifts)[len(shifts) // 2]
+            if all(kept.start <= time + shift <= kept.end for time in kill_times(clip)):
+                duplicates[index] = other
+                break
+        else:
+            for digest, time in packets[index].items():
+                owners.setdefault(digest, []).append((index, time))
+    return duplicates
 
 
 def multi_kill_windows(kills, duration, lead_in=.5, lead_out=.85):

@@ -46,6 +46,11 @@ If the score is readable and the skull is visible but the test finds no match, d
 While a montage scan runs, **Stop scan** stops it after the current frames. Finished replays are kept, and **Resume replay scan** picks up the rest later. Closing the window during a scan saves it first; close again to quit at once, which stops every FFmpeg and Tesseract process QuickClip started.
 
 3. Select a row and click **Play clip** to preview it in FFplay. FFmpeg first shrinks the clip to 720p and converts HDR to normal colours, using the Radeon decoder when **Radeon hardware decoding** is on, so 4K replays fit on screen and play smoothly. Click its **Keep** checkbox or press **Space** on the focused row to toggle it. All candidates are checked initially.
+   The **Tick** buttons above the list set every checkbox at once: **All**, **None**, **Targets + headshots**, or **Any weapon, target or award**. Used during a scan, the choice also applies to replays that finish later.
+
+   **Untick duplicates** compares the ticked clips and keeps one of each that shows the same kills, preferring the longer clip. It finds copied files and replays saved so close together that they overlap, because those contain identical encoded video. It does not find copies that were re-encoded. Nothing is deleted: duplicates stay in the list, unticked, and **Detected by** names the clip each one repeats.
+
+   **Extra before vehicle/rocket (s)** starts clips with a target or a **Rocket** weapon earlier, so a long-range shot includes the launch. It adds 1 second by default to **Seconds before**, and changing it updates the current list without another scan.
 4. Choose the output folder and set **Montage format** to MKV or MP4. Click **Build montage** to join the checked clips in filename order.
 
 MP4 copies the prepared video without another encode and converts each audio track to AAC for playback compatibility. MKV keeps the prepared audio tracks as-is. Enter your audio track number in **Mix mic track (optional)** to add a default stereo game-and-mic mix while keeping the separate tracks. QuickClip uses the track named Game or Game Audio for the mix when available, or the first other track. Recordings with a missing track use silence for that track. Leave the field blank to export the original track lineup.

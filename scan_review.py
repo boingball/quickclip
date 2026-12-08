@@ -102,20 +102,24 @@ class SavedScan:
     def pending(self):
         return [source for source in self.sources if source not in self.results]
 
-    def save_result(self, result):
+    def save_result(self, result, rejected=()):
         self.stamps[result.source] = source_stamp(result.source)
         self.results[result.source] = result
-        self.rejections[result.source] = set()
+        self.rejections[result.source] = set(rejected)
         self.write_result(result.source)
 
-    def update_choice(self, source, clip, keep):
-        index = self.results[source].clips.index(clip)
-        rejected = self.rejections[source]
-        if keep:
-            rejected.discard(index)
-        else:
-            rejected.add(index)
-        self.write_result(source)
+    def update_choices(self, choices):
+        """Save (source, clip, keep) choices, writing each changed recording once."""
+        changed = []
+        for source, clip, keep in choices:
+            index = self.results[source].clips.index(clip)
+            rejected = self.rejections[source]
+            if keep == (index in rejected):
+                (rejected.discard if keep else rejected.add)(index)
+                if source not in changed:
+                    changed.append(source)
+        for source in changed:
+            self.write_result(source)
 
     def write_result(self, source):
         result = self.results[source]
