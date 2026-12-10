@@ -1462,6 +1462,13 @@ def export_clip(source, clip, directory, progress=print, *, audio_offset_ms=0,
                    # Preserve the recording's frame cadence and audio timestamp gaps.
                    "-fps_mode", "passthrough", "-af", audio_filter,
                    *FLAC_ARGS]
+        if acceleration.encode or acceleration.decode:
+            video = json.loads(run(["ffprobe", "-v", "error", "-select_streams", "V:0",
+                                    "-show_entries", "stream=color_transfer", "-of", "json",
+                                    str(source)]))["streams"][0]
+            if video.get("color_transfer") in HDR_TRANSFERS:
+                progress("Using CPU decoding and encoding to preserve HDR colour and bit depth.")
+                acceleration = VideoAcceleration()
         encode_video(command, streams, encoded, progress, acceleration, duration)
         return publish_export(encoded, directory, stem)
 
@@ -1815,9 +1822,9 @@ def normalize_montage_segment(path, destination, width, height, audio, order, pr
                f"setsar=1,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2")
     if retain_hdr:
         filters += ",format=yuv420p10le"
-        if acceleration.encode:
-            progress("Using CPU encoding to retain 10-bit HDR.")
-            acceleration = VideoAcceleration(decode=acceleration.decode)
+        if acceleration.encode or acceleration.decode:
+            progress("Using CPU decoding and encoding to retain 10-bit HDR.")
+            acceleration = VideoAcceleration()
     elif hdr:
         if "zscale" not in ffmpeg_features("ffmpeg", "-filters"):
             raise ValueError("Converting a mixed HDR montage requires the FFmpeg zscale filter.")
@@ -2107,14 +2114,33 @@ def write_montage(sources, candidates, output, progress=print, *, audio_offset_m
             try:
                 audio_count = len(probe(result.source).audio)
                 source_stat = result.source.stat()
-            except (OSError, RuntimeError, ValueError) as error:
+                source_video = json.loads(run(["ffprobe", "-v", "error", "-select_streams", "V:0",
+                                               "-show_entries", "stream=pix_fmt,color_space,color_transfer,"
+                                               "color_primaries,color_range", "-of", "json",
+                                               str(result.source)]))["streams"][0]
+            except (IndexError, KeyError, OSError, RuntimeError, ValueError) as error:
                 result.errors.append(f"{result.source.name} · Reading source streams · {error}")
                 continue
+            source_hdr = source_video.get("color_transfer") in HDR_TRANSFERS
+            source_10bit = source_hdr and "10" in source_video.get("pix_fmt", "")
+
+            def matches_source_hdr(layout):
+                video = layout[0]
+                return (not source_hdr or
+                        (all(video.get(key) == source_video.get(key) for key in
+                             ("color_transfer", "color_primaries", "color_space"))
+                         and (not source_video.get("color_range") or
+                              video.get("color_range") == source_video["color_range"])
+                         and (not source_10bit or "10" in video.get("pix_fmt", ""))))
+
             source_index = source_order[result.source]
             for clip_index, clip in enumerate(result.clips, 1):
                 check_montage_pause(stop)
-                key = montage_cache_key([str(result.source.resolve()), source_stat.st_size,
-                                         source_stat.st_mtime_ns, clip.start, clip.end, audio_offset_ms])
+                key_settings = [str(result.source.resolve()), source_stat.st_size,
+                                source_stat.st_mtime_ns, clip.start, clip.end, audio_offset_ms]
+                if source_hdr:
+                    key_settings.append("hdr-10bit-extract")
+                key = montage_cache_key(key_settings)
                 name = f"segment-{source_index:06d}-{clip_index:06d}"
                 path = staging / f"{name}-{key}.mkv"
                 legacy = staging / f"{name}.mkv"
@@ -2127,7 +2153,10 @@ def write_montage(sources, candidates, output, progress=print, *, audio_offset_m
                     expected_duration = clip.end - clip.start
                     timing = {"audio_offset": audio_offset_ms / 1000}
                     cached = reusable_montage_media(path, audio_count, expected_duration, **timing)
-                    if cached is None and legacy.is_file():
+                    if cached is not None and not matches_source_hdr(cached[0]):
+                        path.unlink()
+                        cached = None
+                    if cached is None and legacy.is_file() and not source_hdr:
                         try:
                             cached = validate_montage_media(legacy, audio_count, expected_duration, **timing)
                         except (OSError, RuntimeError, ValueError) as error:
@@ -2143,6 +2172,8 @@ def write_montage(sources, candidates, output, progress=print, *, audio_offset_m
                             encoded = export_clip(result.source, clip, Path(scratch), progress=report,
                                                   audio_offset_ms=audio_offset_ms, acceleration=acceleration)
                             layout, duration = validate_montage_media(encoded, audio_count, expected_duration, **timing)
+                            if not matches_source_hdr(layout):
+                                raise ValueError("The extracted clip lost its HDR colour tags or 10-bit depth.")
                             encoded.replace(path)
                 except (OSError, RuntimeError, ValueError) as error:
                     result.errors.append(f"{label} · Extracting intermediate · {error}")
@@ -2477,18 +2508,20 @@ def mic_envelope(kills, ramp=.15):
     return expression
 
 
-def flip_expression():
+def flip_expression(*, bit_depth=8):
     """A card flip: the first clip folds to a vertical line, then the next unfolds from it."""
+    black, neutral = 16 << (bit_depth - 8), 128 << (bit_depth - 8)
+
     def sample(clip, scale):
         x = f"(W/2+(X-W/2)/max({scale},0.001))"
         pixel = f"if(eq(PLANE,0),{clip}0({x},Y),if(eq(PLANE,1),{clip}1({x},Y),{clip}2({x},Y)))"
-        return f"if(lt(abs(X-W/2),{scale}*W/2),{pixel},if(eq(PLANE,0),16,128))"
+        return f"if(lt(abs(X-W/2),{scale}*W/2),{pixel},if(eq(PLANE,0),{black},{neutral}))"
     return f"if(gt(P,0.5),{sample('a', '(2*P-1)')},{sample('b', '(1-2*P)')})"
 
 
-def transition_filter(name, seconds):
+def transition_filter(name, seconds, *, bit_depth=8):
     """Return the xfade options and any filter to apply to the finished transition."""
-    xfade = {"Flip": "custom:expr='" + flip_expression() + "'", "Whip pan": "slideleft",
+    xfade = {"Flip": "custom:expr='" + flip_expression(bit_depth=bit_depth) + "'", "Whip pan": "slideleft",
              "Zoom punch": "zoomin", "Flash": "fadewhite", "Pixelate": "pixelize", "Slide": "smoothup"}[name]
     after = ",tmix=frames=5" if name == "Whip pan" else ""
     return f"xfade=transition={xfade}:duration={seconds:.6f}:offset=0{after}"
@@ -2540,7 +2573,7 @@ class StyledSegment:
     source_duration: float
 
 
-def styled_streams(segment, index, style, size, start_frame, end_frame):
+def styled_streams(segment, index, style, size, start_frame, end_frame, hdr_profile=None):
     """Filters that turn input `index` into a styled [v{index}] and stereo [a{index}]."""
     width, height = size
     video = f"[{index}:v:0]setpts=PTS-STARTPTS,fps={segment.rate},settb=AVTB"
@@ -2554,8 +2587,20 @@ def styled_streams(segment, index, style, size, start_frame, end_frame):
     else:
         geometry = (f"scale=w='max(2,trunc(min({width},{height}*dar)/2)*2)':"
                     f"h='max(2,trunc(min({height},{width}/dar)/2)*2)',pad={width}:{height}:(ow-iw)/2:(oh-ih)/2")
-    # Frame first, then tone map and convert the (smaller) final picture.
-    finish = (("," + SDR_TONEMAP) if segment.hdr else "") + ",format=yuv420p,setsar=1," + SDR_TAGS
+    # Keep compatible HDR footage in 10-bit; convert ordinary SDR when needed.
+    if hdr_profile is not None:
+        tags = ("setparams=range=limited:"
+                f"color_primaries={hdr_profile['primaries']}:color_trc={hdr_profile['transfer']}:"
+                f"colorspace={hdr_profile['space']}")
+        if segment.hdr:
+            finish = ",format=yuv420p10le,setsar=1," + tags
+        else:
+            # Give an SDR intro or clip a 100-nit reference white in the HDR output.
+            finish = ("," + SDR_TAGS + ",zscale=t=linear:npl=100,format=gbrpf32le,"
+                      f"zscale=p={hdr_profile['primaries']}:t={hdr_profile['transfer']}:"
+                      f"m={hdr_profile['space']}:r=tv:npl=100,format=yuv420p10le,setsar=1," + tags)
+    else:
+        finish = (("," + SDR_TONEMAP) if segment.hdr else "") + ",format=yuv420p,setsar=1," + SDR_TAGS
     fps = float(Fraction(segment.rate))
     # Detailed scaling and tone mapping only need the frames this piece uses.
     trim = (f"tpad=stop_mode=clone:stop={end_frame},"
@@ -2650,9 +2695,36 @@ def styled_montage(segments, staging, output, output_format, mic_mix_track, styl
                                     video.get("color_transfer") in HDR_TRANSFERS, duration))
         if len(styled) == 1:
             first = video
-    size = VERTICAL_SIZE if style.vertical != "Off" else (max(2, first["width"] // 2 * 2), max(2, first["height"] // 2 * 2))
-    if not can_tonemap and any(item.hdr for item in styled):
-        raise ValueError("Styled HDR montages require an FFmpeg build with the zscale filter.")
+    colour_profiles = [segment.layout[0] for segment in segments]
+    hdr_colours = [video for video in colour_profiles if video.get("color_transfer") in HDR_TRANSFERS]
+    hdr_profile = None
+    ordinary_sdr = all(video.get("color_transfer") in (None, "bt709")
+                       and video.get("color_primaries") in (None, "bt709")
+                       and video.get("color_space") in (None, "bt709")
+                       and video.get("color_range", "tv") == "tv"
+                       for video in colour_profiles if video.get("color_transfer") not in HDR_TRANSFERS)
+    if hdr_colours and ordinary_sdr and all(video.get("color_primaries") and video.get("color_space")
+                                           and video.get("color_range", "tv") == "tv"
+                                           for video in hdr_colours):
+        colours = {(video["color_transfer"], video["color_primaries"], video["color_space"])
+                   for video in hdr_colours}
+        if len(colours) == 1 and (len(hdr_colours) == len(colour_profiles) or can_tonemap):
+            transfer, primaries, space = colours.pop()
+            hdr_profile = {"transfer": transfer, "primaries": primaries, "space": space}
+    if hdr_profile is None and not can_tonemap and any(item.hdr for item in styled):
+        raise ValueError("Mixed HDR and SDR montage clips need an FFmpeg build with the zscale filter.")
+    if hdr_profile is not None:
+        progress(f"Preserving 10-bit HDR ({hdr_profile['transfer']}) in the styled montage.")
+        if len(hdr_colours) != len(colour_profiles):
+            progress("Converting SDR intro or clips into the montage's HDR colour space.")
+        if acceleration.encode or acceleration.decode:
+            progress("Using CPU decoding and encoding for 10-bit HDR montage pieces.")
+            acceleration = VideoAcceleration()
+    elif any(item.hdr for item in styled):
+        progress("Clips use incompatible colour profiles; tone mapping this montage to SDR.")
+    reference = hdr_colours[0] if hdr_profile is not None else first
+    size = VERTICAL_SIZE if style.vertical != "Off" else (max(2, reference["width"] // 2 * 2),
+                                                        max(2, reference["height"] // 2 * 2))
     fps = float(Fraction(styled[0].rate))
     if style.transition == "Random":
         plan_key = montage_cache_key([item.path.name for item in styled])
@@ -2689,9 +2761,16 @@ def styled_montage(segments, staging, output, output_format, mic_mix_track, styl
         piece_keys.append(key)
         pieces.append(destination)
         checks = {"video_frames": round(duration * fps), "tolerance": max(1.5 / fps, .04)}
-        if reusable_montage_media(destination, 1, duration, **checks):
-            progress(f"{label} · Reusing encoded piece.")
-            return
+        cached = reusable_montage_media(destination, 1, duration, **checks)
+        if cached:
+            video = cached[0][0]
+            if hdr_profile is None or (video.get("pix_fmt") == "yuv420p10le"
+                                       and video.get("color_transfer") == hdr_profile["transfer"]
+                                       and video.get("color_primaries") == hdr_profile["primaries"]
+                                       and video.get("color_space") == hdr_profile["space"]):
+                progress(f"{label} · Reusing encoded piece.")
+                return
+            destination.unlink()
         check_montage_pause(stop)
         working = staging / f"working-{destination.name}"
         working.unlink(missing_ok=True)
@@ -2704,11 +2783,22 @@ def styled_montage(segments, staging, output, output_format, mic_mix_track, styl
         streams += ["-filter_complex_threads", "2", "-filter_complex", ";".join(graph),
                     "-map", "[vout]", "-map", "[aout]", "-t", f"{duration:.6f}", *FLAC_ARGS,
                     "-sample_fmt:a", "s32"]
-        streams += ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
+        if hdr_profile is None:
+            streams += ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                        "-color_range", "tv"]
+        else:
+            streams += ["-pix_fmt:v", "yuv420p10le", "-colorspace", hdr_profile["space"],
+                        "-color_primaries", hdr_profile["primaries"], "-color_trc", hdr_profile["transfer"],
+                        "-color_range", "tv"]
         try:
             encode_video(command, streams, working, lambda message: progress(f"{label} · {message}"),
                          acceleration, duration)
-            validate_montage_media(working, 1, duration, **checks)
+            layout, _ = validate_montage_media(working, 1, duration, **checks)
+            if hdr_profile is not None and (layout[0].get("pix_fmt") != "yuv420p10le"
+                                            or layout[0].get("color_transfer") != hdr_profile["transfer"]
+                                            or layout[0].get("color_primaries") != hdr_profile["primaries"]
+                                            or layout[0].get("color_space") != hdr_profile["space"]):
+                raise ValueError(f"The encoder did not retain 10-bit HDR and its colour tags: {layout[0]}.")
         except (OSError, RuntimeError, ValueError) as error:
             working.unlink(missing_ok=True)
             raise RuntimeError(f"{label} · {error}") from error
@@ -2719,7 +2809,7 @@ def styled_montage(segments, staging, output, output_format, mic_mix_track, styl
         tail = gaps[index] if index < len(styled) - 1 else 0
         source_label = f"{segments[index].result.source.name} at {segments[index].clip.start:.2f}s"
         head_frame, tail_frame = round(head * fps), round((item.duration - tail) * fps)
-        graph = styled_streams(item, 0, style, size, head_frame, tail_frame)
+        graph = styled_streams(item, 0, style, size, head_frame, tail_frame, hdr_profile)
         graph.append("[v0]null[vout]")
         graph.append(f"[a0]atrim=start={head:.6f}:end={item.duration - tail:.6f},asetpts=PTS-STARTPTS[aout]")
         encode_piece(f"{index:04d}-body", [item.path], graph, f"Styling clip {index + 1}/{len(styled)} · {source_label}",
@@ -2729,11 +2819,17 @@ def styled_montage(segments, staging, output, output_format, mic_mix_track, styl
             name = names[index]
             gap = tail
             gap_frames = round(gap * fps)
-            graph = styled_streams(item, 0, style, size, tail_frame, tail_frame + gap_frames)
-            graph += styled_streams(following, 1, style, size, 0, gap_frames)
-            graph.append(f"[v0]settb=1/({item.rate})[va]")
-            graph.append(f"[v1]settb=1/({item.rate})[vb]")
-            graph.append(f"[va][vb]{transition_filter(name, gap)},format=yuv420p,trim=end_frame={gap_frames}[vout]")
+            graph = styled_streams(item, 0, style, size, tail_frame, tail_frame + gap_frames, hdr_profile)
+            graph += styled_streams(following, 1, style, size, 0, gap_frames, hdr_profile)
+            working_format = "yuv444p10le" if hdr_profile is not None else "yuv444p"
+            pixel_format = "yuv420p10le" if hdr_profile is not None else "yuv420p"
+            graph.append(f"[v0]format={working_format},settb=1/({item.rate})[va]")
+            graph.append(f"[v1]format={working_format},settb=1/({item.rate})[vb]")
+            transition_tags = (",setparams=range=limited:"
+                               f"color_primaries={hdr_profile['primaries']}:color_trc={hdr_profile['transfer']}:"
+                               f"colorspace={hdr_profile['space']}") if hdr_profile is not None else ""
+            graph.append(f"[va][vb]{transition_filter(name, gap, bit_depth=10 if hdr_profile else 8)},"
+                         f"format={pixel_format},trim=end_frame={gap_frames}{transition_tags}[vout]")
             graph.append(f"[a0]atrim=start={item.duration - gap:.6f},asetpts=PTS-STARTPTS[aa]")
             graph.append(f"[a1]atrim=end={gap:.6f},asetpts=PTS-STARTPTS[ab]")
             graph.append(f"[aa][ab]acrossfade=d={gap:.6f}:c1=tri:c2=tri[aout]")
