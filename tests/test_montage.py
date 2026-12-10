@@ -73,7 +73,8 @@ class TimelineTests(unittest.TestCase):
     def test_video_and_audio_arguments_stay_scoped(self):
         source = Path(r"C:\Replay Folder\Battlefield (1).mkv")
         output = Path(r"C:\Output Folder\tmp clip.mkv")
-        with patch.object(qc, "run_export") as encode:
+        with patch.object(qc, "ffmpeg_features", return_value=["h264_amf"]), \
+                patch.object(qc, "run_export") as encode:
             qc.encode_video(["ffmpeg"], ["-i", str(source), *qc.FLAC_ARGS], output,
                             quiet, qc.VideoAcceleration(decode=True, encode=True), 2)
         argv = encode.call_args.args[0]
@@ -87,6 +88,20 @@ class TimelineTests(unittest.TestCase):
 
 
 class MontageTests(unittest.TestCase):
+    def test_hdr_amf_requires_p010_in_ffmpeg_build(self):
+        with patch.object(qc.shutil, "which", return_value="ffmpeg"), \
+                patch.object(qc, "ffmpeg_features", return_value=["hevc_amf"]), \
+                patch.object(qc, "run", return_value=b"Supported pixel formats: nv12 p010le\n"):
+            qc.hevc_amf_10bit_available.cache_clear()
+            self.assertTrue(qc.hevc_amf_10bit_available())
+            self.assertTrue(qc.resolve_video_acceleration(qc.VideoAcceleration(encode=True), quiet).encode)
+        with patch.object(qc.shutil, "which", return_value="ffmpeg"), \
+                patch.object(qc, "ffmpeg_features", return_value=["hevc_amf"]), \
+                patch.object(qc, "run", return_value=b"Supported pixel formats: nv12 yuv420p\n"):
+            qc.hevc_amf_10bit_available.cache_clear()
+            self.assertFalse(qc.hevc_amf_10bit_available())
+        qc.hevc_amf_10bit_available.cache_clear()
+
     @classmethod
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory(prefix="quickclip-qa-", dir=os.environ.get("QUICKCLIP_QA_TMP"))
@@ -240,6 +255,78 @@ class MontageTests(unittest.TestCase):
                 self.assertEqual(video["pix_fmt"], "yuv420p10le")
                 self.assertEqual((video["color_transfer"], video["color_primaries"], video["color_space"]),
                                  ("arib-std-b67", "bt2020", "bt2020nc"))
+
+    def test_radeon_hdr_uses_hevc_main10_when_available(self):
+        if "libx265" not in qc.ffmpeg_features("ffmpeg", "-encoders"):
+            self.skipTest("libx265 is needed to emulate the AMF output without a Radeon GPU")
+        clips = [qc.BatchResult(self.a, [qc.Clip(.2, 1.2, ())], [], []),
+                 qc.BatchResult(self.a, [qc.Clip(1.5, 2.5, ())], [], [])]
+        original = qc.run_export
+        amf_commands = []
+
+        def emulate_amf(command, description, progress, duration=None):
+            if "hevc_amf" in command:
+                amf_commands.append(command)
+                command = list(command)
+                command[command.index("hevc_amf")] = "libx265"
+                command[command.index("-pix_fmt:v") + 1] = "yuv420p10le"
+                for option in ("-usage:v", "-quality:v", "-rc:v", "-qp_i:v", "-qp_p:v"):
+                    position = command.index(option)
+                    del command[position:position + 2]
+                command[-1:-1] = ["-preset:v", "ultrafast", "-x265-params", "pools=1:frame-threads=1"]
+            return original(command, description, progress, duration)
+
+        with patch.object(qc, "hevc_amf_10bit_available", return_value=True), \
+                patch.object(qc, "run_export", side_effect=emulate_amf):
+            results, montage = qc.write_montage(
+                [self.a], clips, self.root / "Radeon HDR emulated", quiet, ordered=True,
+                output_format="mp4", style=qc.MontageStyle(transition="Slide"),
+                acceleration=qc.VideoAcceleration(encode=True))
+        self.assertEqual([result.errors for result in results], [[], []])
+        self.assertEqual(len(amf_commands), 3)
+        self.assertTrue(all("p010le" in command and "main10" in command for command in amf_commands))
+        details = json.loads(qc.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                                     "-show_entries", "stream=codec_name,codec_tag_string,pix_fmt,color_transfer,"
+                                     "color_primaries,color_space", "-of", "json", str(montage)]))["streams"][0]
+        self.assertEqual((details["codec_name"], details["codec_tag_string"], details["pix_fmt"],
+                          details["color_transfer"], details["color_primaries"], details["color_space"]),
+                         ("hevc", "hvc1", "yuv420p10le", "arib-std-b67", "bt2020", "bt2020nc"))
+
+    def test_radeon_hdr_failure_restarts_with_cpu(self):
+        if "libx265" not in qc.ffmpeg_features("ffmpeg", "-encoders"):
+            self.skipTest("libx265 is needed to emulate one completed AMF piece")
+        clips = [qc.BatchResult(self.a, [qc.Clip(.2, 1.2, ())], [], []),
+                 qc.BatchResult(self.a, [qc.Clip(1.5, 2.5, ())], [], [])]
+        original = qc.run_export
+        attempts = []
+        messages = []
+
+        def fail_amf(command, description, progress, duration=None):
+            if "hevc_amf" in command:
+                attempts.append(command)
+                if len(attempts) > 1:
+                    raise RuntimeError("Synthetic GPU Main10 failure after one piece")
+                command = list(command)
+                command[command.index("hevc_amf")] = "libx265"
+                command[command.index("-pix_fmt:v") + 1] = "yuv420p10le"
+                for option in ("-usage:v", "-quality:v", "-rc:v", "-qp_i:v", "-qp_p:v"):
+                    position = command.index(option)
+                    del command[position:position + 2]
+                command[-1:-1] = ["-preset:v", "ultrafast", "-x265-params", "pools=1:frame-threads=1"]
+            return original(command, description, progress, duration)
+
+        with patch.object(qc, "hevc_amf_10bit_available", return_value=True), \
+                patch.object(qc, "run_export", side_effect=fail_amf):
+            results, montage = qc.write_montage(
+                [self.a], clips, self.root / "Radeon HDR fallback", messages.append, ordered=True,
+                style=qc.MontageStyle(transition="Flash"),
+                acceleration=qc.VideoAcceleration(encode=True))
+        self.assertEqual([result.errors for result in results], [[], []])
+        self.assertGreaterEqual(len(attempts), 2)
+        self.assertTrue(any("Retrying all montage pieces on the CPU" in message for message in messages))
+        video = qc.montage_segment_info(montage)[0][0]
+        self.assertEqual((video["codec_name"], video["pix_fmt"], video["color_transfer"]),
+                         ("h264", "yuv420p10le", "arib-std-b67"))
 
     def test_sdr_only_transition_remains_sdr(self):
         clips = [qc.BatchResult(self.b, [qc.Clip(.1, 1.1, ())], [], []),
