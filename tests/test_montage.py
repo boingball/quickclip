@@ -99,7 +99,8 @@ class MontageTests(unittest.TestCase):
         cls.make_recording(cls.b, 3, "24", "128x72", "yuv420p", ["48000"], stereo=True)
 
     @classmethod
-    def make_recording(cls, path, duration, rate, size, pixel_format, sample_rates, *, hdr=False, stereo=False):
+    def make_recording(cls, path, duration, rate, size, pixel_format, sample_rates, *, hdr=False, stereo=False,
+                       transfer="arib-std-b67"):
         command = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
                    f"testsrc2=s={size}:r={rate}:d={duration}"]
         for index, sample_rate in enumerate(sample_rates):
@@ -110,8 +111,8 @@ class MontageTests(unittest.TestCase):
             command += ["-map", f"{index + 1}:a", f"-metadata:s:a:{index}",
                         f"title={('Game', 'Mic', 'Chat')[index]}"]
         if hdr:
-            command += ["-vf", "setparams=range=limited:color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc",
-                        "-x264-params", "colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc"]
+            command += ["-vf", f"setparams=range=limited:color_primaries=bt2020:color_trc={transfer}:colorspace=bt2020nc",
+                        "-x264-params", f"colorprim=bt2020:transfer={transfer}:colormatrix=bt2020nc"]
         qc.run(command + ["-c:v", "libx264", "-threads:v", "2", "-pix_fmt", pixel_format,
                           "-c:a", "pcm_s16le", "-ac:a", "2" if stereo else "1", str(path)])
 
@@ -213,13 +214,86 @@ class MontageTests(unittest.TestCase):
                 expected_frames = 105 + 81 + (16 + 146 - 85) - (12 if transition != "None" else 0)
                 expected = expected_frames / 30
                 layout, _ = qc.validate_montage_media(montage, 1, expected, tolerance=.16)
-                self.assertEqual(layout[0]["pix_fmt"], "yuv420p")
+                self.assertEqual(layout[0]["pix_fmt"], "yuv420p10le")
                 self.assertEqual(layout[1]["sample_rate"], "48000")
                 details = json.loads(qc.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
                                              "-count_frames", "-show_entries", "stream=nb_read_frames,color_transfer",
                                              "-of", "json", str(montage)]))["streams"][0]
-                self.assertEqual(details["color_transfer"], "bt709")
+                self.assertEqual(details["color_transfer"], "arib-std-b67")
                 self.assertEqual(int(details["nb_read_frames"]), expected_frames)
+
+    def test_hdr_transitions_and_slow_playback_keep_hlg(self):
+        clips = [qc.BatchResult(self.a, [qc.Clip(.2, 1.2, ())], [], []),
+                 qc.BatchResult(self.a, [qc.Clip(1.5, 2.5, ())], [], [])]
+        for transition in ("Flip", "Whip pan", "Zoom punch", "Flash", "Pixelate", "Slide"):
+            with self.subTest(transition=transition):
+                results, montage = qc.write_montage(
+                    [self.a], clips, self.root / f"HDR {transition}", quiet, ordered=True,
+                    style=qc.MontageStyle(transition=transition), speeds=[.5, 1],
+                    acceleration=qc.VideoAcceleration(encode=True, decode=True)
+                    if transition == "Flip" else qc.VideoAcceleration())
+                self.assertEqual([result.errors for result in results], [[], []])
+                self.assertIsNotNone(montage)
+                layout, _ = qc.montage_segment_info(montage)
+                video = layout[0]
+                self.assertEqual((video["width"], video["height"]), (160, 96))
+                self.assertEqual(video["pix_fmt"], "yuv420p10le")
+                self.assertEqual((video["color_transfer"], video["color_primaries"], video["color_space"]),
+                                 ("arib-std-b67", "bt2020", "bt2020nc"))
+
+    def test_sdr_only_transition_remains_sdr(self):
+        clips = [qc.BatchResult(self.b, [qc.Clip(.1, 1.1, ())], [], []),
+                 qc.BatchResult(self.b, [qc.Clip(1.3, 2.3, ())], [], [])]
+        results, montage = qc.write_montage(
+            [self.b], clips, self.root / "SDR transition", quiet, ordered=True,
+            style=qc.MontageStyle(transition="Flip"))
+        self.assertEqual([result.errors for result in results], [[], []])
+        video = qc.montage_segment_info(montage)[0][0]
+        self.assertEqual((video["pix_fmt"], video["color_transfer"]), ("yuv420p", "bt709"))
+
+    def test_sdr_intro_keeps_hdr_resolution_and_hlg_output(self):
+        music = self.root / "HDR music.wav"
+        qc.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                "sine=f=440:r=48000:d=1", str(music)])
+        clips = [qc.BatchResult(self.b, [qc.Clip(.2, 1.2, ())], [], []),
+                 qc.BatchResult(self.a, [qc.Clip(.2, 1.2, ())], [], [])]
+        results, montage = qc.write_montage(
+            [self.b, self.a], clips, self.root / "HDR with SDR intro", quiet, ordered=True,
+            intro_source=self.b, output_format="mp4", music=music, music_volume=30,
+            style=qc.MontageStyle(transition="Flash"))
+        self.assertEqual([result.errors for result in results], [[], []])
+        self.assertIsNotNone(montage)
+        video = qc.montage_segment_info(montage)[0][0]
+        self.assertEqual((video["width"], video["height"]), (160, 96))
+        self.assertEqual((video["pix_fmt"], video["color_transfer"]), ("yuv420p10le", "arib-std-b67"))
+
+    def test_pq_hdr_and_vertical_framing_keep_hdr(self):
+        source = self.root / "PQ HDR.mkv"
+        self.make_recording(source, 2.2, "24", "128x72", "yuv420p10le", ["48000"],
+                            hdr=True, transfer="smpte2084")
+        clips = [qc.BatchResult(source, [qc.Clip(.1, .9, ())], [], []),
+                 qc.BatchResult(source, [qc.Clip(1.1, 1.9, ())], [], [])]
+        results, montage = qc.write_montage(
+            [source], clips, self.root / "PQ transition", quiet, ordered=True,
+            style=qc.MontageStyle(transition="Flash"))
+        self.assertEqual([result.errors for result in results], [[], []])
+        self.assertEqual(qc.montage_segment_info(montage)[0][0]["color_transfer"], "smpte2084")
+        mixed = [clips[0], qc.BatchResult(self.a, [qc.Clip(.2, 1.2, ())], [], [])]
+        results, montage = qc.write_montage(
+            [source, self.a], mixed, self.root / "Mixed HDR profiles", quiet, ordered=True,
+            style=qc.MontageStyle(transition="Slide"))
+        self.assertEqual([result.errors for result in results], [[], []])
+        video = qc.montage_segment_info(montage)[0][0]
+        self.assertEqual((video["pix_fmt"], video["color_transfer"]), ("yuv420p", "bt709"))
+        for mode in qc.VERTICAL_MODES[1:]:
+            with self.subTest(mode=mode), patch.object(qc, "VERTICAL_SIZE", (240, 426)):
+                results, montage = qc.write_montage(
+                    [source], clips[:1], self.root / f"PQ {mode}", quiet, ordered=True,
+                    style=qc.MontageStyle(vertical=mode))
+                self.assertEqual([result.errors for result in results], [[]])
+                video = qc.montage_segment_info(montage)[0][0]
+                self.assertEqual((video["width"], video["height"], video["pix_fmt"],
+                                  video["color_transfer"]), (240, 426, "yuv420p10le", "smpte2084"))
 
     def test_audio_marker_follows_video_through_full_clip_slowmo(self):
         source = self.root / "AV sync markers.mkv"
