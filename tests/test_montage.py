@@ -287,9 +287,8 @@ class MontageTests(unittest.TestCase):
         # Two clip extractions and three styled pieces (two bodies and a transition).
         self.assertEqual(len(amf_commands), 5)
         self.assertTrue(all("p010le" in command and "main10" in command for command in amf_commands))
-        if "hevc_metadata" in qc.ffmpeg_features("ffmpeg", "-bsfs"):
-            self.assertTrue(all(any(part.startswith("hevc_metadata=colour_primaries=9:transfer_characteristics=18")
-                                    for part in command) for command in amf_commands))
+        # hevc_metadata cannot parse AMF's parameter sets at encoder start: never in the encode.
+        self.assertFalse(any("-bsf:v" in command for command in amf_commands))
         details = json.loads(qc.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
                                      "-show_entries", "stream=codec_name,codec_tag_string,pix_fmt,color_transfer,"
                                      "color_primaries,color_space", "-of", "json", str(montage)]))["streams"][0]
@@ -332,6 +331,23 @@ class MontageTests(unittest.TestCase):
         self.assertEqual((video["codec_name"], video["pix_fmt"], video["color_transfer"], video["color_primaries"],
                           video["color_space"]), ("hevc", "yuv420p10le", "arib-std-b67", "bt2020", "bt2020nc"))
         self.assertFalse(any("Using CPU" in message for message in messages), messages)
+
+    def test_hevc_without_colour_description_is_stamped_without_reencoding(self):
+        if "libx265" not in qc.ffmpeg_features("ffmpeg", "-encoders") or \
+                "hevc_metadata" not in qc.ffmpeg_features("ffmpeg", "-bsfs"):
+            self.skipTest("libx265 and hevc_metadata are needed")
+        plain = self.root / "untagged-hevc.mkv"
+        qc.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=64x64:r=25:d=0.4",
+                "-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-preset", "ultrafast",
+                "-x265-params", "log-level=error:pools=1:frame-threads=1", str(plain)])
+        profile = {"transfer": "arib-std-b67", "primaries": "bt2020", "space": "bt2020nc", "range": "tv"}
+        self.assertFalse(qc.hdr_stream_matches(plain, profile))
+        packets = qc.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=size",
+                          "-of", "csv=p=0", str(plain)])
+        self.assertTrue(qc.stamp_hevc_colour(plain, profile, lambda _: None))
+        self.assertTrue(qc.hdr_stream_matches(plain, profile))
+        self.assertEqual(len(qc.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                     "packet=size", "-of", "csv=p=0", str(plain)]).split()), len(packets.split()))
 
     def test_partial_hdr_tags_are_completed_for_the_radeon(self):
         self.assertEqual(qc.hdr_colour_profile({"color_transfer": "smpte2084"}),
