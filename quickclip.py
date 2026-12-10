@@ -1594,13 +1594,23 @@ def clip_preview_frames(source, clip):
     length = clip.end - clip.start
     for position in (.08, .5, .92):
         seconds = clip.start + length * position
-        image = run(["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{seconds:.3f}",
-                     "-filter_threads", "1", "-threads:v", "1", "-i", str(source),
-                     "-map", "0:V:0", "-frames:v", "1",
-                     "-vf", "scale=160:90:force_original_aspect_ratio=decrease,pad=160:90:(ow-iw)/2:(oh-ih)/2",
-                     "-c:v", "ppm", "-f", "image2pipe", "pipe:1"])
+        image = preview_frame(source, seconds)
         frames.append((seconds, image))
     return frames
+
+
+def preview_frame(source, seconds):
+    from preview_cache import cached_frame, preview_cache_dir
+
+    def render(path, time):
+        return run(["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{time:.3f}",
+                    "-filter_threads", "1", "-threads:v", "1", "-i", str(path),
+                    "-map", "0:V:0", "-frames:v", "1",
+                    "-vf", "scale=160:90:force_original_aspect_ratio=decrease,"
+                           "pad=160:90:(ow-iw)/2:(oh-ih)/2",
+                    "-c:v", "ppm", "-f", "image2pipe", "pipe:1"])
+
+    return cached_frame(source, seconds, render, preview_cache_dir(settings_path()))
 
 
 def prepare_output(sources, output):

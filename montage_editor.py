@@ -9,7 +9,8 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from quickclip import (Clip, RECORDING_EXTENSIONS, TRANSITIONS, montage_transitions,
-                       probe, render_transition_preview, run)
+                       preview_frame, probe, render_transition_preview)
+from ui_theme import DARK, LIGHT
 
 
 class MontageEditor:
@@ -89,8 +90,11 @@ class MontageEditor:
 
         preview = ttk.LabelFrame(outer, text="Selected clip", padding=8)
         preview.pack(fill="x", pady=(0, 8))
-        self.preview_image = ttk.Label(preview, width=320, anchor="center")
-        self.preview_image.pack(side="left", padx=(0, 12))
+        preview_picture = ttk.Frame(preview, width=320, height=180)
+        preview_picture.pack(side="left", padx=(0, 12))
+        preview_picture.pack_propagate(False)
+        self.preview_image = ttk.Label(preview_picture, anchor="center")
+        self.preview_image.pack(fill="both", expand=True)
         detail = ttk.Frame(preview)
         detail.pack(side="left", fill="both", expand=True)
         self.preview_title = tk.StringVar(value="Select a clip below")
@@ -139,6 +143,10 @@ class MontageEditor:
         ttk.Button(footer, text="Save order", command=self.save).pack(side="right")
         ttk.Button(footer, text="Cancel", command=self.close).pack(side="right", padx=(0, 6))
         self.clip_menu = tk.Menu(window, tearoff=False)
+        self.clip_menu.add_command(label="Move to front", command=lambda: self.move_to("front"))
+        self.clip_menu.add_command(label="Move to middle", command=lambda: self.move_to("middle"))
+        self.clip_menu.add_command(label="Move to back", command=lambda: self.move_to("back"))
+        self.clip_menu.add_separator()
         self.clip_menu.add_command(label="Remove from montage", command=self.remove_selected)
         self.clip_menu.add_command(label="Toggle opening pick", command=self.toggle_best)
         self.render(self.order[0] if self.order else None)
@@ -218,6 +226,7 @@ class MontageEditor:
         self.card_titles[index] = subtitle
         for widget in (card, label, title, subtitle):
             widget.bind("<ButtonPress-1>", lambda event, item=index: self.card_press(event, item))
+            widget.bind("<Double-Button-1>", lambda event, item=index: self.preview_clip(item))
             widget.bind("<B1-Motion>", self.drag_motion)
             widget.bind("<Button-3>", lambda event, item=index: self.show_clip_menu(event, item))
             self.bind_hover(widget, index)
@@ -292,8 +301,9 @@ class MontageEditor:
         tip.overrideredirect(True)
         tip.attributes("-topmost", True)
         tip.geometry(f"+{x}+{y}")
-        label = tk.Label(tip, text=f"{name}\n{details}", justify="left", background="#fff6d5",
-                         foreground="#18202d", relief="solid", borderwidth=1, padx=7, pady=5,
+        colors = DARK if getattr(self.window.master, "quickclip_dark", False) else LIGHT
+        label = tk.Label(tip, text=f"{name}\n{details}", justify="left", background=colors["surface"],
+                         foreground=colors["fg"], relief="solid", borderwidth=1, padx=7, pady=5,
                          wraplength=460)
         label.pack()
 
@@ -319,6 +329,12 @@ class MontageEditor:
             self.clip_menu.tk_popup(event.x_root, event.y_root)
         finally:
             self.clip_menu.grab_release()
+
+    def preview_clip(self, index):
+        self.cancel_drag()
+        if self.select_clip(index):
+            self.play_selected()
+        return "break"
 
     def drag_motion(self, event):
         index = self.drag_source
@@ -435,6 +451,25 @@ class MontageEditor:
             self.order.pop(old)
             self.order.insert(new, index)
             self.render(index)
+
+    def move_to(self, destination):
+        if not self.commit_current():
+            return
+        index = self.selected()
+        if index is None:
+            return
+        self.order.remove(index)
+        if destination == "front":
+            self.order.insert(0, index)
+            if self.best:
+                self.best = ([index] + [item for item in self.best if item != index])[:3]
+        else:
+            self.best = [item for item in self.best if item != index]
+            slot = len(self.order) // 2 if destination == "middle" else len(self.order)
+            slot = max(slot, len(self.best))
+            self.order.insert(slot, index)
+        self.render(index)
+        self.notice.set(f"Moved clip to {destination}: {self.clips[index][0].name}")
 
     def toggle_best(self):
         if not self.commit_current():
@@ -660,11 +695,7 @@ class MontageEditor:
 
     @staticmethod
     def frame_image(source, time):
-        return run(["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{time:.3f}",
-                    "-filter_threads", "1", "-threads:v", "1", "-i", str(source),
-                    "-map", "0:V:0", "-frames:v", "1",
-                    "-vf", "scale=160:90:force_original_aspect_ratio=decrease,"
-                           "pad=160:90:(ow-iw)/2:(oh-ih)/2", "-c:v", "ppm", "-f", "image2pipe", "pipe:1"])
+        return preview_frame(source, time)
 
     def poll_images(self):
         if self.stop.is_set():
