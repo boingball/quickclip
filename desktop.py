@@ -788,6 +788,7 @@ class Desktop:
             removed = self.kept.difference(chosen)
             if removed:
                 self.set_kept({index: False for index in removed})
+            self.save_arrangement()
             self.status.set(f"Montage order saved · {len(best)} opening pick(s)"
                             + (f" · intro: {intro.name}" if intro else "")
                             + (f" · music: {music.name} at {music_volume}%" if music else ""))
@@ -1473,6 +1474,55 @@ class Desktop:
             self.review_warning_shown = True
             messagebox.showwarning("QuickClip", f"Could not save replay review progress. {error}")
 
+    def clip_key(self, index):
+        """A clip's identity across sessions: its recording and its detected times."""
+        source, clip = self.clips[index]
+        return [str(source), round(clip.start, 3), round(clip.end, 3)]
+
+    def save_arrangement(self):
+        """Write the montage arrangement next to the saved replay review, so it survives a restart."""
+        saved = self.saved_scan
+        if saved is None or not self.clips or any(source not in saved.results for source, _ in self.clips):
+            return
+        key = self.clip_key
+        try:
+            saved.save_arrangement({
+                "order": [key(index) for index in self.montage_order],
+                "best": [key(index) for index in self.montage_best],
+                "intro": str(self.montage_intro) if self.montage_intro else None,
+                "intro_transition": self.montage_intro_transition,
+                "transitions": [[key(index), name] for index, name in self.montage_transition_overrides.items()],
+                "edits": [[key(index), list(edit)] for index, edit in self.montage_edits.items()],
+                "music": str(self.montage_music) if self.montage_music else None,
+                "music_volume": self.montage_music_volume,
+            })
+        except OSError as error:
+            self.warn_review_save(error)
+
+    def restore_arrangement(self, saved):
+        arrangement = saved.load_arrangement()
+        if arrangement is None:
+            return
+        lookup = {tuple(self.clip_key(index)): index for index in range(len(self.clips))}
+
+        def index_of(key):
+            return lookup.get(tuple([key[0], round(float(key[1]), 3), round(float(key[2]), 3)]))
+
+        try:
+            self.montage_order = [i for i in map(index_of, arrangement.get("order", [])) if i is not None]
+            self.montage_best = [i for i in map(index_of, arrangement.get("best", [])) if i is not None]
+            self.montage_transition_overrides = {index_of(key): name for key, name in arrangement.get("transitions", [])
+                                                 if index_of(key) is not None}
+            self.montage_edits = {index_of(key): tuple(edit) for key, edit in arrangement.get("edits", [])
+                                  if index_of(key) is not None}
+            intro, music = arrangement.get("intro"), arrangement.get("music")
+            self.montage_intro = Path(intro) if intro and Path(intro).is_file() else None
+            self.montage_intro_transition = arrangement.get("intro_transition") if self.montage_intro else None
+            self.montage_music = Path(music) if music and Path(music).is_file() else None
+            self.montage_music_volume = int(arrangement.get("music_volume", 25))
+        except (TypeError, ValueError, IndexError):
+            return
+
     def restore_replay_list(self):
         saved = self.saved_scan
         self.clear(montage=True)
@@ -1482,6 +1532,7 @@ class Desktop:
                 result = saved.results[source]
                 self.feed_results.append(result)
                 self.append_candidates(result)
+        self.restore_arrangement(saved)
         self.load_saved_audio_metadata(saved)
         self.update_keep_count()
         pending = len(saved.pending())

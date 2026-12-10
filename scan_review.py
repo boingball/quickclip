@@ -116,6 +116,9 @@ class SavedScan:
                 replacement.rejections[source] = self.rejections[source]
                 replacement.stamps[source] = self.stamps[source]
                 replacement.write_result(source)
+        arrangement = self.load_arrangement()
+        if arrangement is not None:
+            replacement.save_arrangement({key: value for key, value in arrangement.items() if key != "version"})
         write_json(self.directory.parent / "latest.json", plan)
         self.__dict__.update(replacement.__dict__)
 
@@ -137,6 +140,20 @@ class SavedScan:
                     changed.append(source)
         for source in changed:
             self.write_result(source)
+
+    def arrangement_path(self):
+        return self.directory / "arrangement.json"
+
+    def save_arrangement(self, arrangement):
+        """Keep the montage editor's order, picks, intro, transitions, edits and music."""
+        write_json(self.arrangement_path(), {"version": 1, **arrangement})
+
+    def load_arrangement(self):
+        try:
+            data = json.loads(self.arrangement_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) and data.get("version") == 1 else None
 
     def write_result(self, source):
         result = self.results[source]
