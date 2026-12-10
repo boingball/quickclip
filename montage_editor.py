@@ -460,13 +460,14 @@ class MontageEditor:
             return
         self.order.remove(index)
         if destination == "front":
-            self.order.insert(0, index)
-            if self.best:
-                self.best = ([index] + [item for item in self.best if item != index])[:3]
+            # Opening picks keep their place. "Front" means the first regular clip
+            # unless the selected clip is itself an opening pick.
+            slot = 0 if index in self.best else len(self.best)
+            self.order.insert(slot, index)
         else:
-            self.best = [item for item in self.best if item != index]
-            slot = len(self.order) // 2 if destination == "middle" else len(self.order)
-            slot = max(slot, len(self.best))
+            if index in self.best:
+                self.best.remove(index)
+            slot = max(len(self.order) // 2, len(self.best)) if destination == "middle" else len(self.order)
             self.order.insert(slot, index)
         self.render(index)
         self.notice.set(f"Moved clip to {destination}: {self.clips[index][0].name}")
