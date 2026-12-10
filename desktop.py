@@ -23,6 +23,7 @@ from quickclip import (
     resume_montage_job, run, save_montage_job, scan_kills, skull_search_area, skull_search_preview,
     WeaponReference, clip_preview_frames, filter_recording_dates, make_weapon_reference, recognize_weapon,
     recording_date, MontageStyle, TRANSITIONS, VERTICAL_MODES, matches_weapons, parse_weapon_filter, settings_path,
+    log_progress,
     load_presets, merge_weapon_references, preview_command, kill_children, clip_kills,
     add_long_shot_lead, clip_packets, find_duplicates,
 )
@@ -590,6 +591,7 @@ class Desktop:
             while True:
                 kind, value = self.messages.get_nowait()
                 if kind == "progress":
+                    log_progress(value)
                     if self.montage_pause is None or not self.montage_pause.is_set():
                         self.status.set(value)
                     continue

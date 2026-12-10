@@ -276,7 +276,8 @@ class MontageTests(unittest.TestCase):
                 command[-1:-1] = ["-preset:v", "ultrafast", "-x265-params", "pools=1:frame-threads=1"]
             return original(command, description, progress, duration)
 
-        with patch.object(qc, "hevc_amf_10bit_available", return_value=True), \
+        with patch.object(qc, "hevc_amf_hdr_unavailable", return_value=None), \
+                patch.object(qc, "_hdr_amf_failure", None), \
                 patch.object(qc, "run_export", side_effect=emulate_amf):
             results, montage = qc.write_montage(
                 [self.a], clips, self.root / "Radeon HDR emulated", quiet, ordered=True,
@@ -322,7 +323,8 @@ class MontageTests(unittest.TestCase):
             return original(command, description, progress, duration)
 
         messages = []
-        with patch.object(qc, "hevc_amf_10bit_available", return_value=True), \
+        with patch.object(qc, "hevc_amf_hdr_unavailable", return_value=None), \
+                patch.object(qc, "_hdr_amf_failure", None), \
                 patch.object(qc, "run_export", side_effect=amf_without_vui):
             exported = qc.export_clip(self.a, qc.Clip(.2, 1.2, ()), self.root / "amf clip", messages.append,
                                       acceleration=qc.VideoAcceleration(encode=True))
@@ -330,6 +332,25 @@ class MontageTests(unittest.TestCase):
         self.assertEqual((video["codec_name"], video["pix_fmt"], video["color_transfer"], video["color_primaries"],
                           video["color_space"]), ("hevc", "yuv420p10le", "arib-std-b67", "bt2020", "bt2020nc"))
         self.assertFalse(any("Using CPU" in message for message in messages), messages)
+
+    def test_partial_hdr_tags_are_completed_for_the_radeon(self):
+        self.assertEqual(qc.hdr_colour_profile({"color_transfer": "smpte2084"}),
+                         {"transfer": "smpte2084", "primaries": "bt2020", "space": "bt2020nc", "range": "tv"})
+        self.assertIsNone(qc.hdr_colour_profile({"color_transfer": "bt709"}))
+
+    def test_radeon_hdr_is_tried_without_p010_in_help_text(self):
+        with patch.object(qc, "ffmpeg_features", return_value=["hevc_amf"]), \
+                patch.object(qc.shutil, "which", return_value="ffmpeg"), \
+                patch.object(qc, "_hdr_amf_failure", None):
+            self.assertIsNone(qc.hevc_amf_hdr_unavailable())
+        with patch.object(qc, "ffmpeg_features", return_value=["h264_amf"]), \
+                patch.object(qc.shutil, "which", return_value="ffmpeg"):
+            self.assertIn("no hevc_amf", qc.hevc_amf_hdr_unavailable())
+
+    def test_progress_log_keeps_messages(self):
+        with patch.object(qc, "settings_path", return_value=self.root / "logcfg" / "settings.json"):
+            qc.log_progress("Radeon HDR encoding skipped: test reason.")
+            self.assertIn("test reason", qc.progress_log_path().read_text(encoding="utf-8"))
 
     def test_radeon_hdr_failure_restarts_with_cpu(self):
         if "libx265" not in qc.ffmpeg_features("ffmpeg", "-encoders"):
@@ -354,7 +375,8 @@ class MontageTests(unittest.TestCase):
                 command[-1:-1] = ["-preset:v", "ultrafast", "-x265-params", "pools=1:frame-threads=1"]
             return original(command, description, progress, duration)
 
-        with patch.object(qc, "hevc_amf_10bit_available", return_value=True), \
+        with patch.object(qc, "hevc_amf_hdr_unavailable", return_value=None), \
+                patch.object(qc, "_hdr_amf_failure", None), \
                 patch.object(qc, "run_export", side_effect=fail_amf):
             results, montage = qc.write_montage(
                 [self.a], clips, self.root / "Radeon HDR fallback", messages.append, ordered=True,
