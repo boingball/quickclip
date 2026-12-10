@@ -283,14 +283,53 @@ class MontageTests(unittest.TestCase):
                 output_format="mp4", style=qc.MontageStyle(transition="Slide"),
                 acceleration=qc.VideoAcceleration(encode=True))
         self.assertEqual([result.errors for result in results], [[], []])
-        self.assertEqual(len(amf_commands), 3)
+        # Two clip extractions and three styled pieces (two bodies and a transition).
+        self.assertEqual(len(amf_commands), 5)
         self.assertTrue(all("p010le" in command and "main10" in command for command in amf_commands))
+        if "hevc_metadata" in qc.ffmpeg_features("ffmpeg", "-bsfs"):
+            self.assertTrue(all(any(part.startswith("hevc_metadata=colour_primaries=9:transfer_characteristics=18")
+                                    for part in command) for command in amf_commands))
         details = json.loads(qc.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
                                      "-show_entries", "stream=codec_name,codec_tag_string,pix_fmt,color_transfer,"
                                      "color_primaries,color_space", "-of", "json", str(montage)]))["streams"][0]
         self.assertEqual((details["codec_name"], details["codec_tag_string"], details["pix_fmt"],
                           details["color_transfer"], details["color_primaries"], details["color_space"]),
                          ("hevc", "hvc1", "yuv420p10le", "arib-std-b67", "bt2020", "bt2020nc"))
+
+    def test_radeon_hdr_clip_extraction_without_vui_still_reads_as_hdr(self):
+        if "libx265" not in qc.ffmpeg_features("ffmpeg", "-encoders") or \
+                "hevc_metadata" not in qc.ffmpeg_features("ffmpeg", "-bsfs"):
+            self.skipTest("libx265 and hevc_metadata are needed to emulate an AMF build without colour VUI")
+        original = qc.run_export
+
+        def amf_without_vui(command, description, progress, duration=None):
+            if "hevc_amf" in command:
+                command = list(command)
+                command[command.index("hevc_amf")] = "libx265"
+                command[command.index("-pix_fmt:v") + 1] = "yuv420p10le"
+                for option in ("-usage:v", "-quality:v", "-rc:v", "-qp_i:v", "-qp_p:v",
+                               "-colorspace", "-color_primaries", "-color_trc", "-color_range"):
+                    position = command.index(option)
+                    del command[position:position + 2]
+                # Like AMF in some drivers: the colour description comes out unspecified (2).
+                strip = "hevc_metadata=colour_primaries=2:transfer_characteristics=2:matrix_coefficients=2"
+                if "-bsf:v" in command:
+                    position = command.index("-bsf:v") + 1
+                    command[position] = strip + "," + command[position]
+                else:
+                    command[-1:-1] = ["-bsf:v", strip]
+                command[-1:-1] = ["-preset:v", "ultrafast", "-x265-params", "pools=1:frame-threads=1"]
+            return original(command, description, progress, duration)
+
+        messages = []
+        with patch.object(qc, "hevc_amf_10bit_available", return_value=True), \
+                patch.object(qc, "run_export", side_effect=amf_without_vui):
+            exported = qc.export_clip(self.a, qc.Clip(.2, 1.2, ()), self.root / "amf clip", messages.append,
+                                      acceleration=qc.VideoAcceleration(encode=True))
+        video = qc.montage_segment_info(exported)[0][0]
+        self.assertEqual((video["codec_name"], video["pix_fmt"], video["color_transfer"], video["color_primaries"],
+                          video["color_space"]), ("hevc", "yuv420p10le", "arib-std-b67", "bt2020", "bt2020nc"))
+        self.assertFalse(any("Using CPU" in message for message in messages), messages)
 
     def test_radeon_hdr_failure_restarts_with_cpu(self):
         if "libx265" not in qc.ffmpeg_features("ffmpeg", "-encoders"):
