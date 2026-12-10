@@ -28,6 +28,7 @@ from quickclip import (
 )
 from scan_review import SavedScan
 from montage_editor import MontageEditor
+from ui_theme import apply_theme
 
 MONTAGE_CUES = ("Kill feed", "KILL badge", "Both", "Badge + feed details")
 
@@ -141,6 +142,7 @@ class Desktop:
         self.montage_cue = tk.StringVar(value=MONTAGE_CUES[0])
         self.radeon_encode = tk.BooleanVar()
         self.radeon_decode = tk.BooleanVar()
+        self.dark_mode = tk.BooleanVar()
         self.shutdown_when_finished = tk.BooleanVar()
         self.slowmo_multikills = tk.BooleanVar()
         self.mic_at_kills = tk.BooleanVar()
@@ -149,6 +151,7 @@ class Desktop:
 
         root.title("QuickClip")
         root.minsize(720, 460)
+        self.light_theme = ttk.Style(root).theme_use()
         body = ttk.Frame(root, padding=10)
         body.pack(fill="both", expand=True)
         file_row = ttk.Frame(body)
@@ -159,6 +162,8 @@ class Desktop:
         self.folder_button.pack(side="left", padx=(8, 0))
         self.settings_button = ttk.Button(file_row, text="Hide settings", command=self.toggle_settings)
         self.settings_button.pack(side="right")
+        ttk.Checkbutton(file_row, text="Dark mode", variable=self.dark_mode,
+                        command=self.change_theme).pack(side="right", padx=(0, 10))
         ttk.Label(file_row, textvariable=self.filename).pack(side="left", padx=10)
         output_row = ttk.Frame(body)
         output_row.pack(fill="x", pady=(8, 0))
@@ -360,6 +365,7 @@ class Desktop:
         self.settings_warning_shown = False
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.load_settings()
+        self.change_theme(save=False)
         self.long_shot_lead.trace_add("write", self.show_clip_starts)
         self.buttons()
         self.poll_task = root.after(100, self.poll)
@@ -398,6 +404,7 @@ class Desktop:
         self.fixed_feed_divider.set(values.get("fixed_feed_divider") is True)
         self.radeon_encode.set(values.get("radeon_encode") is True)
         self.radeon_decode.set(values.get("radeon_decode") is True)
+        self.dark_mode.set(values.get("dark_mode") is True)
         if values.get("feed_mode") in OCR_MODES:
             self.feed_mode.set(values["feed_mode"])
         if values.get("montage_cue") in MONTAGE_CUES:
@@ -444,6 +451,7 @@ class Desktop:
                       from_date=self.from_date.get(), to_date=self.to_date.get(),
                       long_shot_lead=self.long_shot_lead.get(),
                       radeon_encode=self.radeon_encode.get(), radeon_decode=self.radeon_decode.get())
+        values["dark_mode"] = self.dark_mode.get()
         if self.skull_reference is not None:
             values["skull_reference"] = asdict(self.skull_reference)
         values["weapon_references"] = [asdict(reference) for reference in self.weapon_references]
@@ -464,6 +472,11 @@ class Desktop:
             if not self.settings_warning_shown:
                 self.settings_warning_shown = True
                 messagebox.showwarning("QuickClip", f"Could not save settings. {error}")
+
+    def change_theme(self, *, save=True):
+        apply_theme(self.root, self.dark_mode.get(), self.light_theme)
+        if save:
+            self.save_settings()
 
     def stop_scan(self):
         if self.montage_scanning and self.scan_stop is not None:
