@@ -13,10 +13,10 @@ from quickclip import (Clip, RECORDING_EXTENSIONS, TRANSITIONS, montage_transiti
 
 
 class MontageEditor:
-    CARD_WIDTH = 184
+    CARD_WIDTH = 168
 
     def __init__(self, parent, clips, order, best, intro, overall_transition, overrides,
-                 intro_transition, edits, music, music_volume, apply, play):
+                 intro_transition, edits, music, music_volume, apply, play, build):
         self.clips = clips
         self.order = list(order)
         self.best = [index for index in best if index in self.order][:3]
@@ -26,11 +26,13 @@ class MontageEditor:
         self.edits = dict(edits)
         self.apply = apply
         self.play = play
+        self.build = build
         self.current_index = None
         self.cards = {}
         self.card_titles = {}
         self.card_frames = {}
         self.gap_choices = {}
+        self.gap_labels = {}
         self.images = {}
         self.intro_image = None
         self.image_queue = Queue()
@@ -39,6 +41,9 @@ class MontageEditor:
         self.preview_number = 0
         self.players = []
         self.drag_source = None
+        self.drag_slot = None
+        self.drag_ghost = None
+        self.drop_marker = None
         self.tooltip = None
         self.tooltip_task = None
         self.intro = tk.StringVar(value=str(intro) if intro else "")
@@ -50,12 +55,14 @@ class MontageEditor:
         self.notice = tk.StringVar()
 
         self.window = window = tk.Toplevel(parent)
+        self.placeholder = tk.PhotoImage(master=window, width=160, height=90)
         window.title("Arrange montage")
         window.geometry("1080x690")
         window.minsize(760, 510)
         window.transient(parent)
         window.protocol("WM_DELETE_WINDOW", self.close)
         window.bind("<ButtonRelease-1>", self.drag_end, add="+")
+        window.bind("<Escape>", self.cancel_drag, add="+")
 
         outer = ttk.Frame(window, padding=10)
         outer.pack(fill="both", expand=True)
@@ -101,9 +108,10 @@ class MontageEditor:
         controls = ttk.Frame(detail)
         controls.pack(anchor="w", pady=(12, 0))
         ttk.Button(controls, text="Play clip", command=self.play_selected).pack(side="left")
-        ttk.Button(controls, text="Opening pick / remove", command=self.toggle_best).pack(side="left", padx=(6, 0))
+        ttk.Button(controls, text="Toggle opening pick", command=self.toggle_best).pack(side="left", padx=(6, 0))
         ttk.Button(controls, text="Move left", command=lambda: self.move(-1)).pack(side="left", padx=(6, 0))
         ttk.Button(controls, text="Move right", command=lambda: self.move(1)).pack(side="left", padx=(6, 0))
+        ttk.Button(controls, text="Remove clip", command=self.remove_selected).pack(side="left", padx=(6, 0))
 
         heading = ttk.Frame(outer)
         heading.pack(fill="x", pady=(0, 4))
@@ -112,7 +120,7 @@ class MontageEditor:
             side="right")
         timeline = ttk.LabelFrame(outer, text="Montage order", padding=(4, 8))
         timeline.pack(fill="both", expand=True)
-        self.canvas = tk.Canvas(timeline, height=206, highlightthickness=0,
+        self.canvas = tk.Canvas(timeline, height=190, highlightthickness=0,
                                 background=ttk.Style(window).lookup("TFrame", "background"))
         self.canvas.pack(fill="both", expand=True)
         scrollbar = ttk.Scrollbar(timeline, orient="horizontal", command=self.canvas.xview)
@@ -127,8 +135,12 @@ class MontageEditor:
         footer = ttk.Frame(outer)
         footer.pack(fill="x", pady=(8, 0))
         ttk.Label(footer, textvariable=self.notice).pack(side="left")
+        ttk.Button(footer, text="Save and build montage", command=lambda: self.save(build=True)).pack(side="right")
         ttk.Button(footer, text="Save order", command=self.save).pack(side="right")
         ttk.Button(footer, text="Cancel", command=self.close).pack(side="right", padx=(0, 6))
+        self.clip_menu = tk.Menu(window, tearoff=False)
+        self.clip_menu.add_command(label="Remove from montage", command=self.remove_selected)
+        self.clip_menu.add_command(label="Toggle opening pick", command=self.toggle_best)
         self.render(self.order[0] if self.order else None)
         self.poll_images()
         Thread(target=self.load_images, args=(self.intro.get().strip().strip('"'),), daemon=True).start()
@@ -151,26 +163,33 @@ class MontageEditor:
         self.card_titles.clear()
         self.card_frames.clear()
         self.gap_choices.clear()
+        self.gap_labels.clear()
         if self.intro.get().strip() and self.order:
             self.make_intro_card()
-            self.make_gap(None, self.order[0], "Intro → 1")
+            self.make_gap(None, self.order[0])
         for position, index in enumerate(self.order, 1):
             self.make_clip_card(index, position)
             if position < len(self.order):
-                self.make_gap(index, self.order[position], f"{position} → {position + 1}")
+                self.make_gap(index, self.order[position])
         self.track.update_idletasks()
         self.update_scrollregion()
         self.canvas.xview_moveto(left)
-        self.select_clip(selected if selected in self.order else self.order[0] if self.order else None,
-                         commit=False)
+        if self.order:
+            self.select_clip(selected if selected in self.order else self.order[0], commit=False)
+        else:
+            self.current_index = None
+            self.preview_title.set("No clips in this montage")
+            self.preview_image.configure(image="", text="")
+            self.start.set("")
+            self.end.set("")
 
     def make_intro_card(self):
-        card = tk.Frame(self.track, width=self.CARD_WIDTH, height=170, background="#3a4555", padx=3, pady=3)
-        card.pack(side="left", padx=4)
+        card = tk.Frame(self.track, width=self.CARD_WIDTH, height=172, background="#3a4555", padx=2, pady=2)
+        card.pack(side="left", padx=2)
         card.pack_propagate(False)
-        frame = tk.Label(card, text="INTRO", image=self.intro_image, compound="center",
+        frame = tk.Label(card, text="INTRO", image=self.intro_image or self.placeholder, compound="center",
                          width=160, height=90, background="#19212e", foreground="white")
-        frame.pack(pady=(2, 6))
+        frame.pack(pady=(12, 3))
         tk.Label(card, text=Path(self.intro.get().strip().strip('"')).name[:24],
                  background="#3a4555", foreground="white").pack()
         tk.Label(card, text="Plays first", background="#3a4555", foreground="#b7d2ff").pack()
@@ -180,12 +199,12 @@ class MontageEditor:
     def make_clip_card(self, index, position):
         source, clip = self.clips[index]
         colour = "#5998dc" if index == self.current_index else "#465165"
-        card = tk.Frame(self.track, width=self.CARD_WIDTH, height=170, background=colour, padx=3, pady=3)
-        card.pack(side="left", padx=4)
+        card = tk.Frame(self.track, width=self.CARD_WIDTH, height=172, background=colour, padx=2, pady=2)
+        card.pack(side="left", padx=2)
         card.pack_propagate(False)
-        label = tk.Label(card, image=self.images.get(index), width=160, height=90,
+        label = tk.Label(card, image=self.images.get(index, self.placeholder), width=160, height=90,
                          background="#19212e")
-        label.pack(pady=(2, 6))
+        label.pack(pady=(12, 3))
         title = tk.Label(card, text=f"{position}. {source.name[:20]}", background=colour,
                          foreground="white", anchor="w")
         title.pack(fill="x")
@@ -199,24 +218,39 @@ class MontageEditor:
         self.card_titles[index] = subtitle
         for widget in (card, label, title, subtitle):
             widget.bind("<ButtonPress-1>", lambda event, item=index: self.card_press(event, item))
+            widget.bind("<B1-Motion>", self.drag_motion)
+            widget.bind("<Button-3>", lambda event, item=index: self.show_clip_menu(event, item))
             self.bind_hover(widget, index)
             widget.bind("<MouseWheel>", self.scroll_timeline)
 
-    def make_gap(self, left, right, title):
-        gap = ttk.Frame(self.track, width=164, height=170)
-        gap.pack(side="left", padx=3)
+    def make_gap(self, left, right):
+        gap = ttk.Frame(self.track, width=79, height=172)
+        gap.pack(side="left", padx=1)
         gap.pack_propagate(False)
-        ttk.Label(gap, text=f"Transition {title}", anchor="center").pack(fill="x", pady=(24, 4))
         current = self.intro_transition if left is None else self.overrides.get(left)
-        inherited = f"Use overall ({self.overall_transition})"
-        choice = tk.StringVar(value=current or inherited)
-        combo = ttk.Combobox(gap, textvariable=choice, values=(inherited, *TRANSITIONS),
-                             state="readonly", width=20)
-        combo.pack(fill="x")
-        combo.bind("<<ComboboxSelected>>", lambda _event, key=left, var=choice: self.set_transition(key, var.get()))
-        ttk.Button(gap, text="▶ Preview cut", command=lambda key=left: self.preview_cut(key)).pack(
-            pady=(7, 0))
-        self.gap_choices[left] = combo
+        choice = tk.StringVar(value=current or "Overall")
+        controls = ttk.Frame(gap)
+        controls.pack(anchor="center")
+        selector = tk.Menubutton(controls, text="✦▾", width=3, relief="raised", indicatoron=False,
+                                 cursor="hand2")
+        selector.pack(side="left")
+        menu = tk.Menu(selector, tearoff=False)
+        menu.add_radiobutton(label=f"Use overall ({self.overall_transition})", variable=choice,
+                             value="Overall", command=lambda key=left, var=choice: self.set_transition(key, var.get()))
+        menu.add_separator()
+        for effect in TRANSITIONS:
+            menu.add_radiobutton(label=effect, variable=choice, value=effect,
+                                 command=lambda key=left, var=choice: self.set_transition(key, var.get()))
+        selector.configure(menu=menu)
+        ttk.Button(controls, text="▶", width=2, command=lambda key=left: self.preview_cut(key)).pack(side="left")
+        label = ttk.Label(gap, text=current or self.overall_transition, anchor="center", wraplength=76)
+        label.pack(fill="x", pady=(2, 0))
+        ttk.Label(gap, text="━━▶", anchor="center").pack(fill="x", pady=(27, 0))
+        self.gap_choices[left] = choice
+        self.gap_labels[left] = label
+        for widget in (gap, selector, label):
+            widget.bind("<Enter>", lambda event, key=left, other=right: self.schedule_gap_tooltip(event, key, other))
+            widget.bind("<Leave>", lambda _event: self.hide_tooltip())
 
     def bind_hover(self, widget, index):
         widget.bind("<Enter>", lambda event, item=index: self.schedule_tooltip(event, item))
@@ -227,8 +261,20 @@ class MontageEditor:
         x, y = event.x_root + 12, event.y_root + 18
         self.tooltip_task = self.window.after(350, lambda: self.show_tooltip(x, y, index))
 
+    def schedule_gap_tooltip(self, event, left, right):
+        self.hide_tooltip()
+        x, y = event.x_root + 12, event.y_root + 18
+        self.tooltip_task = self.window.after(350, lambda: self.show_gap_tooltip(x, y, left, right))
+
+    def show_gap_tooltip(self, x, y, left, right):
+        before = "Intro" if left is None else self.clips[left][0].name
+        after = self.clips[right][0].name
+        effect = self.intro_transition if left is None else self.overrides.get(left)
+        description = effect or f"Overall ({self.overall_transition})"
+        self.show_text_tooltip(x, y, f"{before} → {after}",
+                               f"Transition: {description}\n✦ changes it · ▶ previews the cut")
+
     def show_tooltip(self, x, y, index):
-        self.tooltip_task = None
         if index is None:
             name = Path(self.intro.get().strip().strip('"')).name
             details = "Intro video"
@@ -238,6 +284,10 @@ class MontageEditor:
             start, end, speed = self.edits.get(index, (clip.start, clip.end, 1.0))
             reasons = ", ".join(clip.reasons) or "No extra detection details"
             details = f"{start:.2f}–{end:.2f}s · {speed:g}× · {reasons}"
+        self.show_text_tooltip(x, y, name, details)
+
+    def show_text_tooltip(self, x, y, name, details):
+        self.tooltip_task = None
         self.tooltip = tip = tk.Toplevel(self.window)
         tip.overrideredirect(True)
         tip.attributes("-topmost", True)
@@ -260,23 +310,83 @@ class MontageEditor:
             return
         self.drag_source = index
         self.drag_x = event.x_root
+        self.drag_slot = None
 
-    def drag_end(self, event):
+    def show_clip_menu(self, event, index):
+        if not self.select_clip(index):
+            return
+        try:
+            self.clip_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.clip_menu.grab_release()
+
+    def drag_motion(self, event):
         index = self.drag_source
+        if index is None or index not in self.order:
+            return
+        if self.drag_ghost is None:
+            if abs(event.x_root - self.drag_x) < 8:
+                return
+            self.hide_tooltip()
+            self.drag_ghost = ghost = tk.Toplevel(self.window)
+            ghost.overrideredirect(True)
+            ghost.attributes("-topmost", True)
+            try:
+                ghost.attributes("-alpha", .85)
+            except tk.TclError:
+                pass
+            thumbnail = self.images.get(index)
+            label = tk.Label(ghost, image=thumbnail, text=self.clips[index][0].name[:22],
+                             compound="top", background="#27466e", foreground="white", padx=4, pady=4)
+            label.pack()
+            self.drop_marker = tk.Frame(self.canvas, background="#ffce48", width=4)
+        self.drag_ghost.geometry(f"+{event.x_root + 15}+{event.y_root + 15}")
+        canvas_left = self.canvas.winfo_rootx()
+        canvas_right = canvas_left + self.canvas.winfo_width()
+        if canvas_left <= event.x_root <= canvas_left + 24:
+            self.canvas.xview_scroll(-1, "units")
+        elif canvas_right - 24 <= event.x_root <= canvas_right:
+            self.canvas.xview_scroll(1, "units")
+        remaining = [item for item in self.order if item != index]
+        if not remaining:
+            slot = 0
+            position = self.cards[index].winfo_rootx()
+        else:
+            slot = sum(event.x_root > self.cards[item].winfo_rootx() + self.cards[item].winfo_width() / 2
+                       for item in remaining)
+            opening_count = sum(item in self.best for item in remaining)
+            slot = min(slot, opening_count) if index in self.best else max(slot, opening_count)
+            if slot == 0:
+                position = self.cards[remaining[0]].winfo_rootx() - 4
+            elif slot == len(remaining):
+                last = self.cards[remaining[-1]]
+                position = last.winfo_rootx() + last.winfo_width() + 4
+            else:
+                before = self.cards[remaining[slot - 1]]
+                after = self.cards[remaining[slot]]
+                position = (before.winfo_rootx() + before.winfo_width() + after.winfo_rootx()) / 2
+        self.drag_slot = slot
+        self.drop_marker.place(x=round(position - canvas_left - 2), y=0, height=172)
+        self.drop_marker.lift()
+
+    def cancel_drag(self, _event=None):
         self.drag_source = None
-        if index is None or abs(event.x_root - self.drag_x) < 12 or not self.commit_current():
+        self.drag_slot = None
+        if self.drag_ghost is not None:
+            self.drag_ghost.destroy()
+            self.drag_ghost = None
+        if self.drop_marker is not None:
+            self.drop_marker.destroy()
+            self.drop_marker = None
+
+    def drag_end(self, _event):
+        index = self.drag_source
+        slot = self.drag_slot
+        self.cancel_drag()
+        if index is None or slot is None or not self.commit_current():
             return
-        centers = [(abs(event.x_root - card.winfo_rootx() - card.winfo_width() / 2), item)
-                   for item, card in self.cards.items()]
-        if not centers:
-            return
-        target = min(centers)[1]
-        if target == index or (index in self.best) != (target in self.best):
-            return
-        old = self.order.index(index)
-        new = self.order.index(target)
         self.order.remove(index)
-        self.order.insert(self.order.index(target) + (old < new), index)
+        self.order.insert(slot, index)
         self.render(index)
 
     def selected(self):
@@ -343,6 +453,23 @@ class MontageEditor:
             self.order.insert(len(self.best) - 1, index)
         self.render(index)
 
+    def remove_selected(self):
+        index = self.selected()
+        if index is None or not self.commit_current():
+            return
+        position = self.order.index(index)
+        if position > 0:
+            self.overrides.pop(self.order[position - 1], None)
+        self.overrides.pop(index, None)
+        self.edits.pop(index, None)
+        if index in self.best:
+            self.best.remove(index)
+        self.order.remove(index)
+        self.current_index = None
+        self.cancel_drag()
+        self.render(self.order[min(position, len(self.order) - 1)] if self.order else None)
+        self.notice.set(f"Removed clip from montage: {self.clips[index][0].name}")
+
     def edited_clip(self, index):
         _, original = self.clips[index]
         start, end, _ = self.edits.get(index, (original.start, original.end, 1.0))
@@ -373,13 +500,15 @@ class MontageEditor:
         return True
 
     def set_transition(self, left, value):
-        selected = None if value.startswith("Use overall") else value
+        selected = None if value == "Overall" else value
         if left is None:
             self.intro_transition = selected
         elif selected is None:
             self.overrides.pop(left, None)
         else:
             self.overrides[left] = selected
+        if left in self.gap_labels:
+            self.gap_labels[left].configure(text=selected or self.overall_transition)
 
     def preview_cut(self, left):
         if not self.commit_current() or not self.order:
@@ -467,8 +596,11 @@ class MontageEditor:
         if index is not None:
             self.play(index, self.edited_clip(index), self.edits.get(index, (0, 0, 1.0))[2])
 
-    def save(self):
+    def save(self, *, build=False):
         if not self.commit_current():
+            return
+        if build and not self.order:
+            messagebox.showerror("QuickClip", "Keep at least one clip to build a montage.", parent=self.window)
             return
         intro = Path(self.intro.get().strip().strip('"')) if self.intro.get().strip() else None
         if intro and not intro.is_file():
@@ -488,9 +620,12 @@ class MontageEditor:
         self.apply(self.order, self.best, intro, self.overrides,
                    self.intro_transition if intro else None, self.edits, music, volume)
         self.close()
+        if build:
+            self.build()
 
     def close(self):
         self.stop.set()
+        self.cancel_drag()
         self.hide_tooltip()
         for player in self.players:
             if player.poll() is None:

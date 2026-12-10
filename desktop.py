@@ -765,6 +765,9 @@ class Desktop:
             self.montage_edits = dict(edits)
             self.montage_music = music
             self.montage_music_volume = music_volume
+            removed = self.kept.difference(chosen)
+            if removed:
+                self.set_kept({index: False for index in removed})
             self.status.set(f"Montage order saved · {len(best)} opening pick(s)"
                             + (f" · intro: {intro.name}" if intro else "")
                             + (f" · music: {music.name} at {music_volume}%" if music else ""))
@@ -778,7 +781,7 @@ class Desktop:
         MontageEditor(self.root, clips, order, self.montage_best, self.montage_intro,
                       self.montage_transition.get(), self.montage_transition_overrides,
                       self.montage_intro_transition, self.montage_edits, self.montage_music,
-                      self.montage_music_volume, apply, play)
+                      self.montage_music_volume, apply, play, self.build_montage)
 
     def update_keep_count(self):
         count = f"{len(self.kept)} of {len(self.clips)} clips kept"
