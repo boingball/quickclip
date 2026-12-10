@@ -9,6 +9,8 @@ import unittest
 from unittest.mock import patch
 
 import quickclip as qc
+from desktop import matches_review_shortcut
+from scan_review import SavedScan
 
 
 def quiet(_message):
@@ -16,6 +18,38 @@ def quiet(_message):
 
 
 class TimelineTests(unittest.TestCase):
+    def test_saved_review_reindexes_after_recording_removal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sources = [root / f"replay-{index}.mkv" for index in range(3)]
+            for source in sources:
+                source.write_bytes(b"recording")
+            review = SavedScan.create(root / "review", root, sources, "Player", 3, 2,
+                                      qc.KillFeedOptions())
+            for index, source in enumerate(sources):
+                review.save_result(qc.BatchResult(source, [qc.Clip(index, index + 1, ())], [], []))
+            review.remove_sources([sources[1]])
+            restored = SavedScan.load(root / "review")
+            self.assertEqual(restored.sources, [sources[0], sources[2]])
+            self.assertEqual(restored.results[sources[2]].clips[0].start, 2)
+
+    def test_review_shortcuts_match_detected_kills_and_targets(self):
+        single = qc.Clip(0, 3, (), ((1, "KILL badge"),))
+        multi = qc.Clip(0, 3, (), ((1, "KILL badge"), (1, "Kills: 3")))
+        headshot = qc.Clip(0, 3, ("Award: HEADSHOT",))
+        rocket = qc.Clip(0, 3, ("Weapon: Rocket",))
+        vehicle = qc.Clip(0, 3, ("Target: Vehicle",))
+        helicopter = qc.Clip(0, 3, ("Target: Helicopter (BALLISTIC)",))
+        self.assertTrue(all(matches_review_shortcut(clip, "Select all") for clip in
+                            (single, multi, headshot, rocket, vehicle, helicopter)))
+        self.assertFalse(matches_review_shortcut(single, "Multi-kill"))
+        self.assertTrue(matches_review_shortcut(multi, "Multi-kill"))
+        self.assertTrue(matches_review_shortcut(headshot, "Headshot"))
+        self.assertFalse(matches_review_shortcut(single, "Headshot"))
+        for clip in (rocket, vehicle, helicopter):
+            self.assertTrue(matches_review_shortcut(clip, "Rocket / vehicle"))
+        self.assertFalse(matches_review_shortcut(single, "Rocket / vehicle"))
+
     def test_grouped_kills_and_clamped_windows(self):
         self.assertEqual(qc.multi_kill_windows([(1, 1), (1, 1)], 15), [])
         for count in (2, 3, 4):
@@ -86,6 +120,64 @@ class MontageTests(unittest.TestCase):
             qc.BatchResult(self.a, [qc.Clip(.2 + offset, 3.7, (), ((1, "Kill feed"), (2.5, "Kill feed")))], [], []),
             qc.BatchResult(self.b, [qc.Clip(.1, 2.8, (), ((1, "Kill feed"),))], [], []),
         ]
+
+    def test_intro_and_custom_order_survive_saved_job(self):
+        output = self.root / "ordered-intro"
+        intro = self.root / "intro-no-audio.mkv"
+        qc.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                "color=c=red:s=128x72:r=24:d=1", "-c:v", "libx264", "-y", str(intro)])
+        later = qc.Clip(2.0, 3.0, (), ((2.5, "Kill feed"),))
+        earlier = qc.Clip(.2, 1.2, (), ((.7, "Kill feed"),))
+        candidates = [qc.BatchResult(self.a, [later], [], []),
+                      qc.BatchResult(self.a, [earlier], [], [])]
+        job = qc.save_montage_job([self.a], candidates, output, 0, ordered=True, intro=intro)
+        plan = json.loads(job.read_text(encoding="utf-8"))
+        self.assertTrue(plan["ordered"])
+        self.assertEqual([row["clips"][0][0] for row in plan["recordings"]], [2.0, .2])
+        results, montage = qc.resume_montage_job(job, output, quiet)
+        self.assertEqual([result.source for result in results], [intro, self.a, self.a])
+        self.assertIsNotNone(montage)
+        layout, _ = qc.validate_montage_media(montage, 3, 3, tolerance=.2)
+        self.assertEqual((layout[0]["width"], layout[0]["height"]), (128, 72))
+
+    def test_intro_works_with_styled_transition(self):
+        output = self.root / "styled-intro"
+        intro = self.root / "intro-styled.mkv"
+        qc.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                "color=c=blue:s=128x72:r=24:d=1", "-c:v", "libx264", "-y", str(intro)])
+        clips = [qc.BatchResult(self.b, [qc.Clip(.2, 1.5, (), ((.7, "Kill feed"),))], [], [])]
+        job = qc.save_montage_job([self.b], clips, output, 0, intro=intro,
+                                  style=qc.MontageStyle(transition="Slide"))
+        _, montage = qc.resume_montage_job(job, output, quiet)
+        self.assertIsNotNone(montage)
+        qc.validate_montage_media(montage, 1, 2.3, tolerance=.5)
+
+    def test_per_cut_transition_slow_playback_and_music(self):
+        output = self.root / "editor-effects"
+        music = self.root / "music.wav"
+        qc.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                "sine=f=440:r=48000:d=1", "-y", str(music)])
+        clips = [qc.BatchResult(self.b, [qc.Clip(.2, 1.2, ())], [], []),
+                 qc.BatchResult(self.b, [qc.Clip(1.3, 2.3, ())], [], []),
+                 qc.BatchResult(self.a, [qc.Clip(.2, 1.2, ())], [], [])]
+        job = qc.save_montage_job([self.a, self.b], clips, output, 0, ordered=True,
+                                  style=qc.MontageStyle(transition="Slide"),
+                                  transition_overrides=["None", None], speeds=[.5, 1, 1],
+                                  music=music, music_volume=30)
+        plan = json.loads(job.read_text(encoding="utf-8"))
+        self.assertEqual(plan["transition_overrides"], ["None", None])
+        self.assertEqual(plan["recordings"][0]["speed"], .5)
+        self.assertEqual(plan["music"]["volume"], 30)
+        _, montage = qc.resume_montage_job(job, output, quiet)
+        self.assertIsNotNone(montage)
+        qc.validate_montage_media(montage, 1, 3.6, tolerance=.5)
+
+    def test_transition_preview_renders_selected_effect(self):
+        destination = self.root / "transition-preview.mkv"
+        qc.render_transition_preview(self.a, qc.Clip(.5, 2.0, ()),
+                                     self.b, qc.Clip(.5, 2.0, ()), "Flash", destination)
+        qc.validate_montage_media(destination, 0, 1.6, tolerance=.2)
+
 
     def test_flac_block_size_and_three_tracks(self):
         command = ["ffmpeg", "-v", "error", "-i", str(self.a), "-map", "0:v", "-map", "0:a",

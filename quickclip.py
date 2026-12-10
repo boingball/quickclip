@@ -278,7 +278,17 @@ SDR_TONEMAP = ("zscale=t=linear:npl=203,format=gbrpf32le,zscale=p=bt709,tonemap=
 SDR_TAGS = "setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
 
 
-def preview_command(path, start, duration, hardware_decode=False):
+def audio_tempo(speed):
+    """FFmpeg atempo filters for playback rates below one half."""
+    values = []
+    while speed < .5:
+        values.append("atempo=0.5")
+        speed /= .5
+    values.append(f"atempo={speed:.6f}")
+    return ",".join(values)
+
+
+def preview_command(path, start, duration, hardware_decode=False, speed=1.0):
     """FFmpeg command that streams a 720p SDR copy of part of a recording for FFplay.
 
     FFplay alone opens 4K captures at full size and cannot use the Radeon decoder, so a 4K
@@ -294,10 +304,13 @@ def preview_command(path, start, duration, hardware_decode=False):
     if transfer in HDR_TRANSFERS and "zscale" in ffmpeg_features("ffmpeg", "-filters"):
         picture += "," + SDR_TONEMAP
     picture += ",format=yuv420p"
+    if speed != 1:
+        picture += f",setpts=(PTS-STARTPTS)/{speed:.6f}"
     hardware = ["-hwaccel", "d3d11va"] if hardware_decode else []
     return ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", *hardware,
             "-ss", f"{start:.3f}", "-t", f"{duration:.3f}", "-i", str(path),
             "-map", "0:V:0", "-map", "0:a:0?", "-vf", picture,
+            "-af", audio_tempo(speed) if speed != 1 else "anull",
             "-c:v", "rawvideo", "-c:a", "pcm_s16le", "-ac", "2", "-f", "nut", "pipe:1"]
 
 
@@ -1741,6 +1754,7 @@ class MontageSegment:
     duration: float
     result: BatchResult
     clip: Clip = None
+    speed: float = 1.0
 
 
 def audio_slot_order(streams, preferred):
@@ -1849,21 +1863,61 @@ def scan_kills(sources, player, before, after, progress=print, *,
 
 
 def save_montage_job(sources, candidates, output, audio_offset_ms, *, output_format="mkv", mic_mix_track=None,
-                     style=None):
+                     style=None, ordered=False, intro=None, transition_overrides=None, speeds=None,
+                     music=None, music_volume=25):
     prepare_output(sources, output)
     source_order = {source: index for index, source in enumerate(sources)}
     recordings = []
-    for result in sorted(candidates, key=lambda item: source_order[item.source]):
+    sequence = candidates if ordered else sorted(candidates, key=lambda item: source_order[item.source])
+    sequence = list(sequence)
+    if speeds is not None and len(speeds) != len(sequence):
+        raise ValueError("Playback speeds must match the selected clips.")
+    for index, result in enumerate(sequence):
         source = result.source.resolve()
         stat = source.stat()
-        recordings.append({"path": str(source), "size": stat.st_size, "modified": stat.st_mtime_ns,
-                           "clips": [[clip.start, clip.end, clip.reasons, clip.cues] for clip in result.clips]})
+        record = {"path": str(source), "size": stat.st_size, "modified": stat.st_mtime_ns,
+                  "clips": [[clip.start, clip.end, clip.reasons, clip.cues] for clip in result.clips]}
+        if speeds is not None:
+            if speeds[index] not in (.25, .5, .75, 1.0):
+                raise ValueError("Choose 0.25×, 0.5×, 0.75×, or normal playback speed.")
+            if speeds[index] != 1:
+                record["speed"] = speeds[index]
+        recordings.append(record)
     settings = {"version": 1, "audio_offset_ms": audio_offset_ms, "recordings": recordings}
+    if ordered:
+        settings["ordered"] = True
+    cuts = len(sequence) + int(intro is not None) - 1
+    if transition_overrides is not None:
+        if len(transition_overrides) != cuts or any(
+                name is not None and name not in TRANSITIONS for name in transition_overrides):
+            raise ValueError("Transition choices must match the cuts in this montage.")
+        if any(name is not None for name in transition_overrides):
+            settings["transition_overrides"] = transition_overrides
+    if intro is not None:
+        intro = intro.resolve()
+        if any(source.resolve() == intro for source in sources):
+            raise ValueError("Choose a separate video for the intro, outside the scanned recordings.")
+        info = probe(intro)
+        stat = intro.stat()
+        settings["intro"] = {"path": str(intro), "size": stat.st_size,
+                             "modified": stat.st_mtime_ns, "duration": info.duration}
+    if music is not None:
+        music = music.resolve()
+        if not 0 <= music_volume <= 100:
+            raise ValueError("Music volume must be between 0 and 100%.")
+        media = json.loads(run(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(music)]))
+        if not any(stream["codec_type"] == "audio" for stream in media["streams"]):
+            raise ValueError("Choose a music file with an audio track.")
+        stat = music.stat()
+        settings["music"] = {"path": str(music), "size": stat.st_size,
+                             "modified": stat.st_mtime_ns, "volume": music_volume}
     if output_format != "mkv":
         settings["output_format"] = output_format
     if mic_mix_track is not None:
         settings["mic_mix_track"] = mic_mix_track
-    if style is not None and style.active:
+    if style is not None and (style.active or any(name not in (None, "None") for name in
+                                                 (transition_overrides or ())) or
+                              any(record.get("speed", 1) != 1 for record in recordings)):
         settings["style"] = asdict(style)
     # Older plans omit the newly introduced defaults. Keep the original job ID so
     # selecting the same clips can still find its extraction checkpoints.
@@ -1928,6 +1982,7 @@ def resume_montage_job(job, output, progress=print, *, acceleration=VideoAcceler
         if plan.get("version") != 1:
             raise ValueError("This saved montage uses an unsupported format.")
         candidates = []
+        speeds = []
         for recording in plan["recordings"]:
             source = Path(recording["path"])
             stat = source.stat()
@@ -1937,15 +1992,36 @@ def resume_montage_job(job, output, progress=print, *, acceleration=VideoAcceler
                           tuple((float(time), str(reason)) for time, reason in (item[3] if len(item) > 3 else ())))
                      for item in recording["clips"]]
             candidates.append(BatchResult(source, clips, [], []))
+            speeds.append(recording.get("speed", 1.0))
+        intro = plan.get("intro")
+        if intro:
+            source = Path(intro["path"])
+            stat = source.stat()
+            if (stat.st_size, stat.st_mtime_ns) != (intro["size"], intro["modified"]):
+                raise ValueError(f"Intro video {source.name} changed since this montage started.")
+            candidates.insert(0, BatchResult(source, [Clip(0, intro["duration"], ())], [], []))
+            speeds.insert(0, 1.0)
+        music = plan.get("music")
+        if music:
+            source = Path(music["path"])
+            stat = source.stat()
+            if (stat.st_size, stat.st_mtime_ns) != (music["size"], music["modified"]):
+                raise ValueError(f"Music file {source.name} changed since this montage started.")
         results, path = write_montage([result.source for result in candidates], candidates, output, progress,
                                      audio_offset_ms=plan["audio_offset_ms"], acceleration=acceleration,
                                      checkpoint=job.parent, stop=stop, output_format=plan.get("output_format", "mkv"),
                                      mic_mix_track=plan.get("mic_mix_track"),
-                                     style=MontageStyle(**plan["style"]) if plan.get("style") else None)
+                                     style=MontageStyle(**plan["style"]) if plan.get("style") else None,
+                                     ordered=plan.get("ordered", False) or bool(intro),
+                                     intro_source=Path(intro["path"]) if intro else None,
+                                     transition_overrides=plan.get("transition_overrides"), speeds=speeds,
+                                     music=Path(music["path"]) if music else None,
+                                     music_volume=music["volume"] if music else 25)
         if path and not any(result.errors for result in results):
             job.unlink()
             for cached in [*job.parent.glob("*.mkv"), *job.parent.glob("styled-*.txt"),
-                           job.parent / "montage.mp4", job.parent / "segments.txt"]:
+                           job.parent / "montage.mp4", job.parent / "music-mix.mp4",
+                           job.parent / "segments.txt"]:
                 try:
                     cached.unlink(missing_ok=True)
                 except OSError as error:
@@ -1957,6 +2033,43 @@ def montage_cache_key(settings):
     return hashlib.sha256(json.dumps([MONTAGE_CACHE_VERSION, settings], sort_keys=True).encode()).hexdigest()[:16]
 
 
+def mix_montage_music(encoded, staging, music, volume, output_format, progress, stop):
+    """Add a looping soundtrack to the default playback track and keep other tracks."""
+    if music is None:
+        return encoded
+    check_montage_pause(stop)
+    layout, duration = montage_segment_info(encoded)
+    audio_count = sum(stream["codec_type"] == "audio" for stream in layout)
+    destination = staging / f"music-mix.{output_format}"
+    destination.unlink(missing_ok=True)
+    music_filter = (f"[1:a:0]volume={volume / 100:.4f},"
+                    "aresample=48000:async=1:first_pts=0,"
+                    "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo")
+    if audio_count:
+        graph = ("[0:a:0]aresample=48000:async=1:first_pts=0,"
+                 "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[game];"
+                 + music_filter + "[music];[game][music]amix=inputs=2:duration=first:normalize=0,"
+                 "alimiter=limit=0.95[mixed]")
+    else:
+        graph = music_filter + f",atrim=duration={duration:.6f}[mixed]"
+    command = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+               "-i", str(encoded), "-stream_loop", "-1", "-i", str(music),
+               "-filter_complex", graph, "-map", "0:v:0", "-map", "[mixed]"]
+    for index in range(1, audio_count):
+        command += ["-map", f"0:a:{index}"]
+    command += ["-map_metadata", "0", "-c:v", "copy", "-c:a", "copy",
+                "-c:a:0", "aac" if output_format == "mp4" else "flac"]
+    if output_format == "mp4":
+        command += ["-b:a:0", "320k", "-movflags", "+faststart"]
+    command += ["-disposition:a:0", "default", "-metadata:s:a:0", "title=Game + music",
+                "-t", f"{duration:.6f}", str(destination)]
+    progress(f"Mixing music at {volume}%…")
+    run_export(command, "Mixing montage music", progress, duration)
+    validate_montage_media(destination, max(1, audio_count), duration, tolerance=.2)
+    check_montage_pause(stop)
+    return destination
+
+
 def check_montage_pause(stop):
     if stop is not None and stop.is_set():
         raise MontagePaused
@@ -1964,13 +2077,14 @@ def check_montage_pause(stop):
 
 def write_montage(sources, candidates, output, progress=print, *, audio_offset_ms=0,
                   acceleration=VideoAcceleration(), checkpoint=None, stop=None,
-                  output_format="mkv", mic_mix_track=None, style=None):
+                  output_format="mkv", mic_mix_track=None, style=None, ordered=False, intro_source=None,
+                  transition_overrides=None, speeds=None, music=None, music_volume=25):
     style = style or MontageStyle()
     if output_format not in ("mkv", "mp4"):
         raise ValueError("Choose MKV or MP4 for the montage.")
     if mic_mix_track is not None and mic_mix_track < 1:
         raise ValueError("Enter a positive mic track number for the montage mix, or leave it blank.")
-    prepare_output(sources, output)
+    prepare_output([source for source in sources if source != intro_source], output)
     source_order = {source: index for index, source in enumerate(sources)}
     workspace = nullcontext(checkpoint) if checkpoint else tempfile.TemporaryDirectory(
         prefix=".quickclip-montage-", dir=output)
@@ -1986,7 +2100,7 @@ def write_montage(sources, candidates, output, progress=print, *, audio_offset_m
                 notify(message)
         results = []
         segments = []
-        for result in candidates:
+        for result_index, result in enumerate(candidates):
             results.append(result)
             if not result.clips:
                 continue
@@ -2034,14 +2148,18 @@ def write_montage(sources, candidates, output, progress=print, *, audio_offset_m
                     result.errors.append(f"{label} · Extracting intermediate · {error}")
                     continue
                 result.exports.append(path)
-                segments.append(MontageSegment(path, layout, duration, result, clip))
+                segments.append(MontageSegment(path, layout, duration, result, clip,
+                                               speeds[result_index] if speeds is not None else 1.0))
         check_montage_pause(stop)
         if not segments or any(result.errors for result in results):
             return results, None
-        segments.sort(key=lambda segment: source_order[segment.result.source])
-        if style.active:
+        if not ordered:
+            segments.sort(key=lambda segment: source_order[segment.result.source])
+        if style.active or any(name not in (None, "None") for name in (transition_overrides or ())) or any(
+                segment.speed != 1 for segment in segments):
             return results, styled_montage(segments, staging, output, output_format, mic_mix_track, style,
-                                           progress, acceleration, stop)
+                                           progress, acceleration, stop, transition_overrides=transition_overrides,
+                                           music=music, music_volume=music_volume)
         expected = max((segment.layout for segment in segments), key=len)
         mixed = any(not compatible_montage_layout(segment.layout, expected) for segment in segments)
         audio = expected[1:]
@@ -2130,6 +2248,7 @@ def write_montage(sources, candidates, output, progress=print, *, audio_offset_m
         run_export(command + [str(encoded)], "Joining montage", progress, total_duration)
         validate_montage_media(encoded, len(audio) + int(mic_mix_track is not None), total_duration,
                                tolerance=.15 + len(ready) * .01, audio_offset=audio_offset_ms / 1000)
+        encoded = mix_montage_music(encoded, staging, music, music_volume, output_format, progress, stop)
         destination = publish_export(encoded, output, "kill-montage")
         progress(f"Joining montage · 100% · {output_format.upper()} saved")
         return results, destination
@@ -2375,6 +2494,39 @@ def transition_filter(name, seconds):
     return f"xfade=transition={xfade}:duration={seconds:.6f}:offset=0{after}"
 
 
+def render_transition_preview(left_source, left_clip, right_source, right_clip, transition, destination):
+    """Render a short visual preview of one cut from the current clip boundaries."""
+    if transition not in TRANSITIONS or transition == "Random":
+        raise ValueError("Choose a specific transition to preview.")
+    length = min(1.0, left_clip.end - left_clip.start, right_clip.end - right_clip.start)
+    if length < .15:
+        raise ValueError("Both clips need at least 0.15 seconds for a transition preview.")
+    gap = min(.4, length / 3) if transition != "None" else 0
+    command = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+               "-ss", f"{left_clip.end - length:.6f}", "-t", f"{length:.6f}", "-i", str(left_source),
+               "-ss", f"{right_clip.start:.6f}", "-t", f"{length:.6f}", "-i", str(right_source)]
+    prep = ("setpts=PTS-STARTPTS,fps=30,scale=640:360:force_original_aspect_ratio=decrease,"
+            "pad=640:360:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,settb=AVTB")
+    if gap:
+        # Show a moment on either side of the effect as well.
+        graph = (f"[0:v:0]{prep}[fulla];[1:v:0]{prep}[fullb];"
+                 f"[fulla]split=2[before][outa];[fullb]split=2[outb][after];"
+                 f"[outa]trim=start={length-gap:.6f}:duration={gap:.6f},setpts=PTS-STARTPTS[a];"
+                 f"[outb]trim=duration={gap:.6f},setpts=PTS-STARTPTS[b];"
+                 f"[a][b]{transition_filter(transition, gap)},format=yuv420p[effect];"
+                 f"[before]trim=duration={length-gap:.6f},setpts=PTS-STARTPTS[pre];"
+                 f"[after]trim=start={gap:.6f},setpts=PTS-STARTPTS[post];"
+                 "[pre][effect][post]concat=n=3:v=1:a=0[v]")
+    else:
+        graph = f"[0:v:0]{prep}[a];[1:v:0]{prep}[b];[a][b]concat=n=2:v=1:a=0[v]"
+    duration = 2 * length - gap
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    run_export(command + ["-filter_complex", graph, "-map", "[v]", "-an", "-c:v", "libx264",
+                          "-threads:v", "1", "-preset:v", "ultrafast", "-t", f"{duration:.6f}",
+                          str(destination)], "Transition preview", lambda _: None, duration)
+    return destination
+
+
 @dataclass
 class StyledSegment:
     path: Path
@@ -2433,7 +2585,7 @@ def styled_streams(segment, index, style, size, start_frame, end_frame):
                          f"setpts=(PTS-STARTPTS)/{speed},fps={segment.rate},"
                          f"tpad=stop_mode=clone:stop={frames},trim=end_frame={frames}"
                          + video_pieces[-1])
-            tempo = "" if speed == 1 else (f",atempo={speed}" if speed >= .5 else f",atempo=0.5,atempo={speed / .5:.6f}")
+            tempo = "" if speed == 1 else "," + audio_tempo(speed)
             graph.append(f"[ap{index}_{n}]atrim=start={start:.6f}:end={end:.6f},asetpts=PTS-STARTPTS"
                          + tempo + f",apad,atrim=duration={length:.6f}" + audio_pieces[-1])
         graph.append("".join(video_pieces) + f"concat=n={len(segment.parts)}:v=1:a=0[vs{index}]")
@@ -2453,7 +2605,8 @@ def montage_transitions(transition, count, seed):
     return [names[index % len(names)] for index in range(count)]
 
 
-def styled_montage(segments, staging, output, output_format, mic_mix_track, style, progress, acceleration, stop):
+def styled_montage(segments, staging, output, output_format, mic_mix_track, style, progress, acceleration, stop,
+                   *, transition_overrides=None, music=None, music_volume=25):
     """Build a montage with transitions, slow motion, vertical framing and a mic mix.
 
     Each clip body and each transition is encoded on its own, then the pieces are joined
@@ -2489,7 +2642,8 @@ def styled_montage(segments, staging, output, output_format, mic_mix_track, styl
         windows = [(round(start * fps) / fps, round(end * fps) / fps) for start, end in windows]
         entry, exit = (int(min(.2, lead) * fps) / fps
                        for lead in (style.slowmo_lead_in, style.slowmo_lead_out))
-        parts = speed_parts(duration, windows, style.slowmo_speed, entry=entry, exit=exit)
+        parts = [(start, end, speed * segment.speed) for start, end, speed in
+                 speed_parts(duration, windows, style.slowmo_speed, entry=entry, exit=exit)]
         frames = sum(round((end - start) * fps / speed) for start, end, speed in parts)
         styled.append(StyledSegment(segment.path, frames / fps, parts,
                                     main, mic, kills, rate,
@@ -2500,11 +2654,6 @@ def styled_montage(segments, staging, output, output_format, mic_mix_track, styl
     if not can_tonemap and any(item.hdr for item in styled):
         raise ValueError("Styled HDR montages require an FFmpeg build with the zscale filter.")
     fps = float(Fraction(styled[0].rate))
-    gap = 0
-    if style.transition != "None" and len(styled) > 1:
-        gap_frames = min(round(style.transition_seconds * fps),
-                         int(min(item.duration for item in styled) * fps / 3))
-        gap = gap_frames / fps
     if style.transition == "Random":
         plan_key = montage_cache_key([item.path.name for item in styled])
         plan_path = staging / f"transitions-{plan_key}.json"
@@ -2519,9 +2668,20 @@ def styled_montage(segments, staging, output, output_format, mic_mix_track, styl
             working_plan.replace(plan_path)
     else:
         names = [style.transition] * (len(styled) - 1)
+    if transition_overrides is not None:
+        if len(transition_overrides) != len(styled) - 1:
+            raise ValueError("Transition choices no longer match the montage clips.")
+        random_names = montage_transitions("Random", len(styled) - 1,
+                                           ":".join(item.path.name for item in styled))
+        names = [random_names[index] if choice == "Random" else choice
+                 for index, override in enumerate(transition_overrides)
+                 for choice in [names[index] if override is None else override]]
+    gaps = [0 if name == "None" else min(round(style.transition_seconds * fps),
+             int(min(styled[index].duration, styled[index + 1].duration) * fps / 3)) / fps
+            for index, name in enumerate(names)]
     piece_keys = []
     pieces = []
-    total = sum(item.duration for item in styled) - gap * (len(styled) - 1)
+    total = sum(item.duration for item in styled) - sum(gaps)
 
     def encode_piece(name, inputs, graph, label, duration):
         key = montage_cache_key([[path.name for path in inputs], graph, round(duration, 6)])
@@ -2555,8 +2715,8 @@ def styled_montage(segments, staging, output, output_format, mic_mix_track, styl
         working.replace(destination)
 
     for index, item in enumerate(styled):
-        head = gap if index > 0 else 0
-        tail = gap if index < len(styled) - 1 else 0
+        head = gaps[index - 1] if index > 0 else 0
+        tail = gaps[index] if index < len(styled) - 1 else 0
         source_label = f"{segments[index].result.source.name} at {segments[index].clip.start:.2f}s"
         head_frame, tail_frame = round(head * fps), round((item.duration - tail) * fps)
         graph = styled_streams(item, 0, style, size, head_frame, tail_frame)
@@ -2567,6 +2727,8 @@ def styled_montage(segments, staging, output, output_format, mic_mix_track, styl
         if tail:
             following = styled[index + 1]
             name = names[index]
+            gap = tail
+            gap_frames = round(gap * fps)
             graph = styled_streams(item, 0, style, size, tail_frame, tail_frame + gap_frames)
             graph += styled_streams(following, 1, style, size, 0, gap_frames)
             graph.append(f"[v0]settb=1/({item.rate})[va]")
@@ -2592,6 +2754,7 @@ def styled_montage(segments, staging, output, output_format, mic_mix_track, styl
     run_export(command + [str(encoded)], "Joining montage", progress, total)
     validate_montage_media(encoded, 1, total, tolerance=.15 + len(pieces) * .01,
                            video_frames=round(total * fps))
+    encoded = mix_montage_music(encoded, staging, music, music_volume, output_format, progress, stop)
     destination = publish_export(encoded, output, "kill-montage-vertical" if style.vertical != "Off" else "kill-montage")
     progress(f"Joining montage · 100% · {output_format.upper()} saved")
     return destination
