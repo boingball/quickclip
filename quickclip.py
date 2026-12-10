@@ -195,12 +195,29 @@ HEVC_MATRICES = {"bt709": 1, "bt470bg": 5, "smpte170m": 6, "bt2020nc": 9, "bt202
 
 
 def hdr_colour_profile(video):
-    """The HDR transfer, primaries and matrix of a probed stream, or None."""
-    if (video.get("color_transfer") not in HDR_TRANSFERS or not video.get("color_primaries")
-            or not video.get("color_space") or video.get("color_range", "tv") != "tv"):
+    """The HDR transfer, primaries, matrix and range of a probed stream, or None.
+
+    Game capture often tags only the transfer. HDR10 and HLG are BT.2020 with the
+    non-constant-luminance matrix, so missing primaries or matrix are filled in.
+    """
+    if video.get("color_transfer") not in HDR_TRANSFERS:
         return None
-    return {"transfer": video["color_transfer"], "primaries": video["color_primaries"],
-            "space": video["color_space"]}
+    return {"transfer": video["color_transfer"], "primaries": video.get("color_primaries") or "bt2020",
+            "space": video.get("color_space") or "bt2020nc",
+            "range": "pc" if video.get("color_range") == "pc" else "tv"}
+
+
+# Set once a Radeon HDR encode has failed every way it can be tried, so the
+# remaining clips go straight to the CPU instead of failing again each time.
+_hdr_amf_failure = None
+
+
+def hevc_amf_hdr_unavailable():
+    """Why AMF HEVC cannot be tried for HDR, or None when it can."""
+    executable = shutil.which("ffmpeg")
+    if executable is None or "hevc_amf" not in ffmpeg_features(executable, "-encoders"):
+        return "this FFmpeg build has no hevc_amf encoder"
+    return _hdr_amf_failure
 
 
 def hevc_amf_hdr_args(profile, *, main10_profile=True):
@@ -212,15 +229,16 @@ def hevc_amf_hdr_args(profile, *, main10_profile=True):
     args = ["-c:v", "hevc_amf", "-pix_fmt:v", "p010le"]
     if main10_profile:
         args += ["-profile:v", "main10"]
+    full = profile.get("range") == "pc"
     args += ["-usage:v", "transcoding", "-quality:v", "quality", "-rc:v", "cqp", "-qp_i:v", "18", "-qp_p:v", "20",
              "-colorspace", profile["space"], "-color_primaries", profile["primaries"],
-             "-color_trc", profile["transfer"], "-color_range", "tv"]
+             "-color_trc", profile["transfer"], "-color_range", "pc" if full else "tv"]
     codes = (HEVC_PRIMARIES.get(profile["primaries"]), HEVC_TRANSFERS.get(profile["transfer"]),
              HEVC_MATRICES.get(profile["space"]))
     executable = shutil.which("ffmpeg")
     if None not in codes and executable and "hevc_metadata" in ffmpeg_features(executable, "-bsfs"):
         args += ["-bsf:v", f"hevc_metadata=colour_primaries={codes[0]}:transfer_characteristics={codes[1]}:"
-                           f"matrix_coefficients={codes[2]}:video_full_range_flag=0"]
+                           f"matrix_coefficients={codes[2]}:video_full_range_flag={int(full)}"]
     return args
 
 
@@ -235,17 +253,28 @@ def hdr_stream_matches(path, profile, codec="hevc"):
     return (video.get("codec_name") == codec and video.get("pix_fmt") == "yuv420p10le"
             and video.get("color_transfer") == profile["transfer"]
             and video.get("color_primaries") == profile["primaries"]
-            and video.get("color_space") == profile["space"] and video.get("color_range") == "tv")
+            and video.get("color_space") == profile["space"]
+            and video.get("color_range") == profile.get("range", "tv"))
 
 
 def encode_hdr_amf(command, streams, encoded, progress, acceleration, duration, profile):
-    """Encode 10-bit HDR with the Radeon (AMF HEVC Main10). False means use the CPU instead."""
-    if not (acceleration.encode and hevc_amf_10bit_available()):
+    """Encode 10-bit HDR with the Radeon (AMF HEVC Main10). False means use the CPU instead.
+
+    The encoder is tried rather than judged by `ffmpeg -h encoder=hevc_amf`, whose
+    pixel-format list differs between builds; a failure is reported and remembered.
+    """
+    global _hdr_amf_failure
+    if not acceleration.encode:
+        return False
+    reason = hevc_amf_hdr_unavailable()
+    if reason is not None:
+        progress(f"Radeon HDR encoding skipped: {reason}.")
         return False
     radeon = command[:1] + RADEON_DECODE_ARGS + command[1:]
     plans = [(radeon, True, "Radeon decoding and HEVC Main10 encoding")] if acceleration.decode else []
     plans += [(command, True, "CPU decoding and Radeon HEVC Main10 encoding"),
               (command, False, "Radeon HEVC encoding of P010 (no profile option)")]
+    failures = []
     for options, main10, description in plans:
         progress(f"Trying {description}…")
         encoded.unlink(missing_ok=True)
@@ -253,13 +282,16 @@ def encode_hdr_amf(command, streams, encoded, progress, acceleration, duration, 
             run_export(options + ["-threads:v", "2"] + streams + hevc_amf_hdr_args(profile, main10_profile=main10)
                        + [str(encoded)], description, progress, duration)
         except RuntimeError as error:
-            progress(f"{description} failed. {str(error).partition(chr(10))[0]}")
+            failures.append(f"{description}: {str(error).partition(chr(10))[0]}")
+            progress(f"{description} failed. {failures[-1]}")
             continue
         if hdr_stream_matches(encoded, profile):
             return True
-        progress(f"{description} lost the 10-bit HDR format or colour tags.")
+        failures.append(f"{description}: the result lost the 10-bit HDR format or colour tags")
+        progress(failures[-1])
     encoded.unlink(missing_ok=True)
-    progress("Radeon HDR encoding is unavailable for this video. Using the CPU.")
+    _hdr_amf_failure = "AMF HEVC Main10 failed earlier in this session (" + " | ".join(failures) + ")"
+    progress(f"Radeon HDR encoding failed; using the CPU from now on. {' | '.join(failures)}")
     return False
 
 
@@ -270,7 +302,7 @@ def resolve_video_acceleration(requested, progress=print):
     if executable is None:
         raise RuntimeError("Install ffmpeg and add it to PATH.")
     encoders = ffmpeg_features(executable, "-encoders")
-    encode = requested.encode and ("h264_amf" in encoders or hevc_amf_10bit_available())
+    encode = requested.encode and ("h264_amf" in encoders or "hevc_amf" in encoders)
     decode = requested.decode and "d3d11va" in ffmpeg_features(executable, "-hwaccels")
     if requested.encode and not encode:
         progress("This FFmpeg build lacks usable Radeon AMF encoding. Using CPU encoding.")
@@ -1558,8 +1590,7 @@ def export_clip(source, clip, directory, progress=print, *, audio_offset_ms=0,
                                     "-of", "json", str(source)]))["streams"][0]
             if video.get("color_transfer") in HDR_TRANSFERS:
                 profile = hdr_colour_profile(video)
-                if profile is not None and encode_hdr_amf(command, streams, encoded, progress, acceleration,
-                                                          duration, profile):
+                if encode_hdr_amf(command, streams, encoded, progress, acceleration, duration, profile):
                     return publish_export(encoded, directory, stem)
                 progress("Using CPU decoding and encoding to preserve HDR colour and bit depth.")
                 acceleration = VideoAcceleration()
@@ -2240,7 +2271,7 @@ def write_montage(sources, candidates, output, progress=print, *, audio_offset_m
             def matches_source_hdr(layout):
                 video = layout[0]
                 return (not source_hdr or
-                        (all(video.get(key) == source_video.get(key) for key in
+                        (all(source_video.get(key) in (None, "unknown", video.get(key)) for key in
                              ("color_transfer", "color_primaries", "color_space"))
                          and (not source_video.get("color_range") or
                               video.get("color_range") == source_video["color_range"])
@@ -2851,12 +2882,13 @@ def _styled_montage_once(segments, staging, output, output_format, mic_mix_track
         progress(f"Preserving 10-bit HDR ({hdr_profile['transfer']}) in the styled montage.")
         if len(hdr_colours) != len(colour_profiles):
             progress("Converting SDR intro or clips into the montage's HDR colour space.")
-        hdr_encoder = "amf" if acceleration.encode and hevc_amf_10bit_available() else "cpu"
+        reason = hevc_amf_hdr_unavailable() if acceleration.encode else None
+        hdr_encoder = "amf" if acceleration.encode and reason is None else "cpu"
         if hdr_encoder == "amf":
             progress("Trying Radeon HEVC Main10 encoding for HDR montage pieces.")
         else:
             if acceleration.encode:
-                progress("HEVC AMF with P010 is unavailable; using CPU encoding for HDR.")
+                progress(f"Radeon HDR encoding skipped: {reason}. Using CPU encoding for HDR.")
             acceleration = VideoAcceleration()
     elif any(item.hdr for item in styled):
         progress("Clips use incompatible colour profiles; tone mapping this montage to SDR.")
@@ -3038,6 +3070,24 @@ def _styled_montage_once(segments, staging, output, output_format, mic_mix_track
     destination = publish_export(encoded, output, "kill-montage-vertical" if style.vertical != "Off" else "kill-montage")
     progress(f"Joining montage · 100% · {output_format.upper()} saved")
     return destination
+
+
+def progress_log_path():
+    """QuickClip's progress log, next to its settings."""
+    return settings_path().with_name("quickclip.log")
+
+
+def log_progress(message):
+    """Keep every progress line, so a reason shown for a moment can be read later."""
+    path = progress_log_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.is_file() and path.stat().st_size > 2_000_000:
+            path.replace(path.with_suffix(".old.log"))
+        with path.open("a", encoding="utf-8") as log:
+            log.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {message}\n")
+    except OSError:
+        pass
 
 
 def settings_path():
