@@ -17,7 +17,7 @@ from tkinter import filedialog, messagebox, ttk
 from date_picker import pick_dates
 from quickclip import (
     BatchResult, DEFAULT_MONTAGE_WORKERS, DEFAULT_SCORE, FEED, GREEN_PLAYER, KillFeedOptions, NAME_TOKEN, OCR_MODES,
-    RECORDING_EXTENSIONS, export_clip, folder_recordings, parse_feed_divider, parse_feed_region, prepare_output,
+    RECORDING_EXTENSIONS, cut_clip, folder_recordings, parse_feed_divider, parse_feed_region, prepare_output,
     MontagePaused, SkullReference, VideoAcceleration, badge_scores, kill_badge_match, latest_montage_job,
     make_skull_reference, preview_feed, preview_kill_badge, probe, process_batch, resolve_video_acceleration,
     resume_montage_job, run, save_montage_job, scan_kills, skull_search_area, skull_search_preview,
@@ -2025,8 +2025,8 @@ class Desktop:
                 prepare_output(self.sources, directory)
             for index, (source, clip) in enumerate(clips, 1):
                 progress(f"Exporting clip {index} of {len(clips)}…")
-                export_clip(source, clip, directory, progress=progress,
-                            audio_offset_ms=audio_offset, acceleration=acceleration)
+                cut_clip(source, clip, directory, progress=progress,
+                         audio_offset_ms=audio_offset, acceleration=acceleration)
             return len(clips)
 
         self.work(operation, lambda count: self.status.set(f"Exported {count} clip(s) to {directory}"))
