@@ -34,6 +34,7 @@ def source_stamp(path):
 class SavedScan:
     def __init__(self, directory, plan):
         self.directory = directory
+        self.plan = plan
         self.input_path = Path(plan["input"])
         self.sources = [Path(source) for source in plan["sources"]]
         self.indices = {source: index for index, source in enumerate(self.sources)}
@@ -101,6 +102,22 @@ class SavedScan:
 
     def pending(self):
         return [source for source in self.sources if source not in self.results]
+
+    def remove_sources(self, sources):
+        removed = set(sources)
+        plan = dict(self.plan)
+        plan["sources"] = [str(source) for source in self.sources if source not in removed]
+        directory = Path(mkdtemp(prefix="scan-", dir=self.directory.parent))
+        plan["directory"] = directory.name
+        replacement = SavedScan(directory, plan)
+        for source in replacement.sources:
+            if source in self.results:
+                replacement.results[source] = self.results[source]
+                replacement.rejections[source] = self.rejections[source]
+                replacement.stamps[source] = self.stamps[source]
+                replacement.write_result(source)
+        write_json(self.directory.parent / "latest.json", plan)
+        self.__dict__.update(replacement.__dict__)
 
     def save_result(self, result, rejected=()):
         self.stamps[result.source] = source_stamp(result.source)

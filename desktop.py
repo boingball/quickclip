@@ -1,7 +1,6 @@
 """Tk desktop interface for QuickClip."""
 from collections import Counter
 from dataclasses import asdict
-from itertools import groupby
 import json
 import math
 import os
@@ -24,10 +23,11 @@ from quickclip import (
     resume_montage_job, run, save_montage_job, scan_kills, skull_search_area, skull_search_preview,
     WeaponReference, clip_preview_frames, filter_recording_dates, make_weapon_reference, recognize_weapon,
     recording_date, MontageStyle, TRANSITIONS, VERTICAL_MODES, matches_weapons, parse_weapon_filter, settings_path,
-    load_presets, merge_weapon_references, preview_command, kill_children,
-    add_long_shot_lead, clip_packets, find_duplicates, has_details, is_highlight, trim_overlaps,
+    load_presets, merge_weapon_references, preview_command, kill_children, clip_kills,
+    add_long_shot_lead, clip_packets, find_duplicates,
 )
 from scan_review import SavedScan
+from montage_editor import MontageEditor
 
 MONTAGE_CUES = ("Kill feed", "KILL badge", "Both", "Badge + feed details")
 
@@ -36,6 +36,20 @@ def clock(seconds):
     minutes, remainder = divmod(seconds, 60)
     hours, minutes = divmod(int(minutes), 60)
     return f"{hours:02}:{minutes:02}:{remainder:05.2f}"
+
+
+def matches_review_shortcut(clip, choice):
+    if choice == "Select all":
+        return True
+    if choice == "Multi-kill":
+        return sum(count for _, count in clip_kills(clip)) >= 2
+    if choice == "Headshot":
+        return any(reason.casefold() == "award: headshot" for reason in clip.reasons)
+    if choice == "Rocket / vehicle":
+        return any(reason.casefold().startswith("weapon: rocket") or
+                   reason.casefold().startswith(("target: vehicle", "target: helicopter"))
+                   for reason in clip.reasons)
+    raise ValueError(f"Unknown review choice: {choice}")
 
 
 class FeedPlayback:
@@ -98,6 +112,14 @@ class Desktop:
         # The last tick button used during a scan also decides for replays still to come.
         self.keep_rule = None
         self.clip_hashes = {}
+        self.montage_order = []
+        self.montage_best = []
+        self.montage_intro = None
+        self.montage_transition_overrides = {}
+        self.montage_intro_transition = None
+        self.montage_edits = {}
+        self.montage_music = None
+        self.montage_music_volume = 25
         self.messages = Queue()
         self.status = tk.StringVar(value="Open an OBS recording or folder to get started.")
         self.filename = tk.StringVar(value="No input selected")
@@ -264,10 +286,12 @@ class Desktop:
         ttk.Label(self.tick_row, text="Tick:").pack(side="left", padx=(0, 5))
         self.tick_buttons = [
             ttk.Button(self.tick_row, text=text, command=command) for text, command in (
-                ("All", lambda: self.tick_clips(lambda _: True)),
+                ("Select all", lambda: self.tick_clips(lambda _: True)),
                 ("None", lambda: self.tick_clips(lambda _: False)),
-                ("Targets + headshots", lambda: self.tick_clips(is_highlight)),
-                ("Any weapon, target or award", lambda: self.tick_clips(has_details)),
+                ("Multi-kill", lambda: self.tick_clips(lambda clip: matches_review_shortcut(clip, "Multi-kill"))),
+                ("Headshot", lambda: self.tick_clips(lambda clip: matches_review_shortcut(clip, "Headshot"))),
+                ("Rocket / vehicle", lambda: self.tick_clips(
+                    lambda clip: matches_review_shortcut(clip, "Rocket / vehicle"))),
             )]
         self.duplicates_button = ttk.Button(self.tick_row, text="Untick duplicates", command=self.untick_duplicates)
         for button in (*self.tick_buttons, self.duplicates_button):
@@ -321,6 +345,7 @@ class Desktop:
         self.export_button = ttk.Button(actions, text="Export selected…", command=self.export)
         self.export_button.pack(side="right")
         self.build_button = ttk.Button(actions, text="Build montage", command=self.build_montage)
+        self.arrange_button = ttk.Button(actions, text="Arrange montage…", command=self.arrange_montage)
         self.pause_button = ttk.Button(actions, text="Pause montage", command=self.pause_montage)
         self.stop_scan_button = ttk.Button(actions, text="Stop scan", command=self.stop_scan)
         self.cancel_shutdown_button = ttk.Button(actions, text="Cancel shutdown", command=self.cancel_shutdown)
@@ -506,6 +531,7 @@ class Desktop:
         for button in self.tick_buttons:
             button.configure(state="normal" if self.clips and (not self.busy or self.montage_scanning) else "disabled")
         self.duplicates_button.configure(state="normal" if len(self.kept) > 1 and not self.busy else "disabled")
+        self.arrange_button.configure(state="normal" if self.kept and not self.busy else "disabled")
         directory = self.output or self.default_output
         self.resume_button.configure(state="normal" if not self.busy and latest_montage_job(directory) else "disabled")
         saved = self.saved_scan
@@ -594,6 +620,14 @@ class Desktop:
 
     def clear(self, montage=False):
         self.clips = []
+        self.montage_order = []
+        self.montage_best = []
+        self.montage_intro = None
+        self.montage_transition_overrides = {}
+        self.montage_intro_transition = None
+        self.montage_edits = {}
+        self.montage_music = None
+        self.montage_music_volume = 25
         self.feed_results.clear()
         self.kept.clear()
         self.keep_rule = None
@@ -606,10 +640,12 @@ class Desktop:
             self.tick_row.grid()
             self.export_button.pack_forget()
             self.build_button.pack(side="right", before=self.keep_label)
+            self.arrange_button.pack(side="right", padx=(0, 6), before=self.build_button)
         else:
             self.table.configure(displaycolumns=self.result_columns)
             self.tick_row.grid_remove()
             self.build_button.pack_forget()
+            self.arrange_button.pack_forget()
             self.export_button.pack(side="right", before=self.keep_label)
 
     def click_keep(self, event):
@@ -714,6 +750,35 @@ class Desktop:
     def show_clip_starts(self, *_):
         for index, (_, clip) in enumerate(self.clips):
             self.table.set(str(index), "start", clock(self.final_clip(clip).start))
+    def arrange_montage(self):
+        if self.busy or not self.kept:
+            return
+        order = [index for index in self.montage_order if index in self.kept]
+        order.extend(index for index in sorted(self.kept) if index not in order)
+
+        def apply(chosen, best, intro, overrides, intro_transition, edits, music, music_volume):
+            self.montage_order = list(chosen)
+            self.montage_best = list(best)
+            self.montage_intro = intro
+            self.montage_transition_overrides = dict(overrides)
+            self.montage_intro_transition = intro_transition
+            self.montage_edits = dict(edits)
+            self.montage_music = music
+            self.montage_music_volume = music_volume
+            self.status.set(f"Montage order saved · {len(best)} opening pick(s)"
+                            + (f" · intro: {intro.name}" if intro else "")
+                            + (f" · music: {music.name} at {music_volume}%" if music else ""))
+
+        def play(index, clip, speed):
+            self.table.selection_set(str(index))
+            self.table.focus(str(index))
+            self.preview(self.clips[index][0], clip, speed)
+
+        clips = [(source, self.final_clip(clip)) for source, clip in self.clips]
+        MontageEditor(self.root, clips, order, self.montage_best, self.montage_intro,
+                      self.montage_transition.get(), self.montage_transition_overrides,
+                      self.montage_intro_transition, self.montage_edits, self.montage_music,
+                      self.montage_music_volume, apply, play)
 
     def update_keep_count(self):
         count = f"{len(self.kept)} of {len(self.clips)} clips kept"
@@ -1609,7 +1674,7 @@ class Desktop:
     def build_montage(self):
         try:
             audio_offset = self.read_audio_offset()
-            extra = self.read_long_shot_lead()
+            self.read_long_shot_lead()
             mic_mix = self.mic_mix_track.get().strip()
             if mic_mix and (not re.fullmatch(r"[0-9]+", mic_mix) or int(mic_mix) < 1):
                 raise ValueError("Enter a positive mic track number for the montage mix, or leave it blank.")
@@ -1623,13 +1688,34 @@ class Desktop:
         directory = self.output or self.default_output or self.choose_output()
         if directory is None:
             return
-        clips = [self.clips[index] for index in sorted(self.kept)]
-        candidates = [BatchResult(source, trim_overlaps([add_long_shot_lead(clip, extra) for _, clip in group]), [], [])
-                      for source, group in groupby(clips, key=lambda item: item[0])]
+        order = [index for index in self.montage_order if index in self.kept]
+        order.extend(index for index in sorted(self.kept) if index not in order)
+        best = [index for index in self.montage_best if index in self.kept]
+        order = best + [index for index in order if index not in best]
+        candidates = []
+        speeds = []
+        for index in order:
+            source, raw = self.clips[index]
+            original = self.final_clip(raw)
+            start, end, speed = self.montage_edits.get(index, (original.start, original.end, 1.0))
+            clip = type(original)(start, end, original.reasons,
+                                  tuple((time, reason) for time, reason in original.cues if start <= time <= end))
+            if candidates and index not in self.montage_edits and candidates[-1].source == source:
+                previous = candidates[-1].clips[0]
+                if previous.start <= clip.start < previous.end < clip.end:
+                    clip = type(clip)(previous.end, clip.end, clip.reasons,
+                                      tuple((time, reason) for time, reason in clip.cues
+                                            if time >= previous.end))
+            candidates.append(BatchResult(source, [clip], [], []))
+            speeds.append(speed)
+        overrides = ([self.montage_intro_transition] if self.montage_intro else []) + [
+            self.montage_transition_overrides.get(index) for index in order[:-1]]
         output_format = self.montage_format.get().lower()
         self.start_montage_export(directory, lambda: save_montage_job(
             self.sources, candidates, directory, audio_offset,
-            output_format=output_format, mic_mix_track=int(mic_mix) if mic_mix else None, style=style))
+            output_format=output_format, mic_mix_track=int(mic_mix) if mic_mix else None, style=style,
+            ordered=True, intro=self.montage_intro, transition_overrides=overrides, speeds=speeds,
+            music=self.montage_music, music_volume=self.montage_music_volume))
 
     def resume_montage(self):
         directory = self.output or self.default_output
@@ -1654,10 +1740,13 @@ class Desktop:
                 self.messages.put(("progress", message))
 
             acceleration = resolve_video_acceleration(requested, progress)
-            return resume_montage_job(get_job(), directory, progress, acceleration=acceleration, stop=pause)
+            job = get_job()
+            plan = json.loads(job.read_text(encoding="utf-8"))
+            result = resume_montage_job(job, directory, progress, acceleration=acceleration, stop=pause)
+            return result, plan["recordings"]
 
         def complete(value):
-            results, path = value
+            (results, path), recordings = value
             failures = [(result.source, result.errors) for result in results if result.errors]
             count = sum(len(result.exports) for result in results)
             if path:
@@ -1667,11 +1756,69 @@ class Desktop:
                 self.status.set("No montage was created.")
             if failures:
                 self.show_failures(failures)
-            elif path and self.can_shutdown and self.shutdown_when_finished.get() and not pause.is_set():
-                self.start_shutdown_countdown(60)
+            elif path and not pause.is_set():
+                self.offer_processed_cleanup(recordings, path)
+                if self.can_shutdown and self.shutdown_when_finished.get():
+                    self.start_shutdown_countdown(60)
 
         self.status.set("Building montage…")
         self.work(operation, complete)
+
+    def offer_processed_cleanup(self, recordings, montage):
+        recordings = list({item["path"]: item for item in recordings}.values())
+        sources = [Path(item["path"]) for item in recordings]
+        if not sources:
+            return
+        names = "\n".join(f"• {source.name}" for source in sources[:10])
+        if len(sources) > 10:
+            names += f"\n…and {len(sources) - 10} more"
+        if not messagebox.askyesno(
+                "Delete processed recordings?",
+                f"Montage saved to:\n{montage}\n\nDelete these {len(sources)} source recording(s)?\n"
+                f"This permanently removes the original files.\n\n{names}", parent=self.root):
+            return
+        deleted, errors = [], []
+        for source, item in zip(sources, recordings):
+            try:
+                stat = source.stat()
+                if (stat.st_size, stat.st_mtime_ns) != (item["size"], item["modified"]):
+                    errors.append(f"{source.name}: changed since the montage was built")
+                    continue
+                source.unlink()
+                deleted.append(source)
+            except OSError as error:
+                errors.append(f"{source.name}: {error}")
+        if deleted:
+            if self.saved_scan is not None:
+                try:
+                    self.saved_scan.remove_sources(deleted)
+                except OSError as error:
+                    errors.append(f"Saved review: {error}")
+            self.refresh_after_cleanup()
+        if errors:
+            messagebox.showwarning("QuickClip", "Could not delete every recording:\n" + "\n".join(errors),
+                                   parent=self.root)
+        elif deleted:
+            self.status.set(f"Deleted {len(deleted)} processed recording(s). Refreshed the list.")
+
+    def refresh_after_cleanup(self):
+        input_path = self.input_path
+        if input_path is not None and input_path.is_dir():
+            try:
+                remaining = folder_recordings(input_path)
+            except ValueError:
+                remaining = []
+            if remaining:
+                self.load_folder(input_path, self.track.get())
+                return
+        self.clear()
+        self.sources = []
+        self.recording_dates = {}
+        self.input_path = None
+        self.default_output = None
+        self.filename.set("No input selected")
+        self.date_range_label.set("No recording dates available")
+        self.save_settings()
 
     def start_shutdown_countdown(self, seconds):
         if not self.shutdown_when_finished.get():
@@ -1715,13 +1862,14 @@ class Desktop:
         detail.insert("end", details)
         detail.configure(state="disabled")
 
-    def preview(self):
+    def preview(self, source=None, clip=None, speed=1.0):
         selected = self.table.selection()
         player = shutil.which("ffplay")
-        if (self.busy and not self.montage_scanning) or not selected or not player:
+        if (self.busy and not self.montage_scanning) or (source is None and not selected) or not player:
             return
-        source, clip = self.clips[int(selected[0])]
-        clip = self.final_clip(clip)
+        if source is None:
+            source, clip = self.clips[int(selected[0])]
+            clip = self.final_clip(clip)
         if shutil.which("ffmpeg") is None:
             messagebox.showerror("QuickClip", "Install ffmpeg and add it to PATH.")
             return
@@ -1731,7 +1879,7 @@ class Desktop:
             # FFmpeg prepares a small SDR picture; FFplay only shows it, in a normal-sized window.
             try:
                 decode = radeon and resolve_video_acceleration(VideoAcceleration(False, True), lambda _: None).decode
-                feeder = subprocess.Popen(preview_command(source, clip.start, clip.end - clip.start, decode),
+                feeder = subprocess.Popen(preview_command(source, clip.start, clip.end - clip.start, decode, speed),
                                           stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,
                                           # Closing FFplay early breaks the pipe; that is not an error.
                                           stderr=subprocess.DEVNULL)
