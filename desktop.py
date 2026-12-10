@@ -10,7 +10,7 @@ import re
 import shutil
 import subprocess
 from tempfile import NamedTemporaryFile
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -109,6 +109,9 @@ class Desktop:
         self.feed_results = []
         self.feed_window = None
         self.feed_playback = None
+        self.clip_preview_lock = Lock()
+        self.clip_preview_number = 0
+        self.clip_preview_processes = None
         self.kept = set()
         # The last tick button used during a scan also decides for replays still to come.
         self.keep_rule = None
@@ -491,6 +494,7 @@ class Desktop:
         if self.montage_pause is not None:
             self.montage_pause.set()
         self.stop_feed_playback()
+        self.stop_clip_preview()
         try:
             self.save_settings()
         except Exception:
@@ -517,6 +521,7 @@ class Desktop:
             return
         self.cancel_shutdown(quiet=True)
         self.stop_feed_playback()
+        self.stop_clip_preview()
         if self.thumbnail_task is not None:
             self.root.after_cancel(self.thumbnail_task)
         if self.scan_stop is not None:
@@ -1890,24 +1895,54 @@ class Desktop:
             messagebox.showerror("QuickClip", "Install ffmpeg and add it to PATH.")
             return
         radeon = self.radeon_decode.get()
+        with self.clip_preview_lock:
+            self.clip_preview_number += 1
+            request = self.clip_preview_number
+            self._stop_clip_preview_locked()
 
         def play():
             # FFmpeg prepares a small SDR picture; FFplay only shows it, in a normal-sized window.
             try:
                 decode = radeon and resolve_video_acceleration(VideoAcceleration(False, True), lambda _: None).decode
-                feeder = subprocess.Popen(preview_command(source, clip.start, clip.end - clip.start, decode, speed),
-                                          stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,
-                                          # Closing FFplay early breaks the pipe; that is not an error.
-                                          stderr=subprocess.DEVNULL)
-                subprocess.Popen([player, "-loglevel", "error", "-autoexit", "-window_title",
-                                  f"{Path(source).name} {clock(clip.start)}", "-"],
-                                 stdin=feeder.stdout)
-                feeder.stdout.close()
+                with self.clip_preview_lock:
+                    if request != self.clip_preview_number:
+                        return
+                    feeder = subprocess.Popen(preview_command(source, clip.start, clip.end - clip.start,
+                                                              decode, speed),
+                                              stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                              # Closing FFplay early breaks the pipe; that is not an error.
+                                              stderr=subprocess.DEVNULL)
+                    try:
+                        player_process = subprocess.Popen(
+                            [player, "-loglevel", "error", "-autoexit", "-window_title",
+                             f"{Path(source).name} {clock(clip.start)}", "-"], stdin=feeder.stdout)
+                    except OSError:
+                        feeder.terminate()
+                        raise
+                    finally:
+                        feeder.stdout.close()
+                    self.clip_preview_processes = (player_process, feeder)
             except (OSError, RuntimeError) as error:
                 # A progress message only updates the status line, so a running scan carries on.
                 self.messages.put(("progress", f"Could not play the clip. {error}"))
 
         Thread(target=play, daemon=True).start()
+
+    def _stop_clip_preview_locked(self):
+        if self.clip_preview_processes is None:
+            return
+        for process in self.clip_preview_processes:
+            if process.poll() is None:
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
+        self.clip_preview_processes = None
+
+    def stop_clip_preview(self):
+        with self.clip_preview_lock:
+            self.clip_preview_number += 1
+            self._stop_clip_preview_locked()
 
     def read_audio_offset(self):
         try:
