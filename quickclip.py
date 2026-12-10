@@ -221,10 +221,11 @@ def hevc_amf_hdr_unavailable():
 
 
 def hevc_amf_hdr_args(profile, *, main10_profile=True):
-    """AMF HEVC Main10 options for P010 HDR, with the colour written into the stream itself.
+    """AMF HEVC Main10 options for P010 HDR, with the colour tags for the container.
 
-    AMF does not write the VUI colour description in every FFmpeg build or driver, and
-    without it the result reads as SDR. The hevc_metadata filter stamps it on afterwards.
+    No bitstream filter here: hevc_metadata cannot parse AMF's parameter sets when the
+    encoder starts ("VPS id 0 not available") and stops the encode. A stream that comes
+    out without its colour description is stamped afterwards (stamp_hevc_colour).
     """
     args = ["-c:v", "hevc_amf", "-pix_fmt:v", "p010le"]
     if main10_profile:
@@ -233,13 +234,40 @@ def hevc_amf_hdr_args(profile, *, main10_profile=True):
     args += ["-usage:v", "transcoding", "-quality:v", "quality", "-rc:v", "cqp", "-qp_i:v", "18", "-qp_p:v", "20",
              "-colorspace", profile["space"], "-color_primaries", profile["primaries"],
              "-color_trc", profile["transfer"], "-color_range", "pc" if full else "tv"]
+    return args
+
+
+def stamp_hevc_colour(path, profile, progress=print):
+    """Write the HDR colour description into an HEVC file that lacks it, without re-encoding.
+
+    Returns whether the file now reads as the given HDR profile.
+    """
+    if hdr_stream_matches(path, profile):
+        return True
     codes = (HEVC_PRIMARIES.get(profile["primaries"]), HEVC_TRANSFERS.get(profile["transfer"]),
              HEVC_MATRICES.get(profile["space"]))
     executable = shutil.which("ffmpeg")
-    if None not in codes and executable and "hevc_metadata" in ffmpeg_features(executable, "-bsfs"):
-        args += ["-bsf:v", f"hevc_metadata=colour_primaries={codes[0]}:transfer_characteristics={codes[1]}:"
-                           f"matrix_coefficients={codes[2]}:video_full_range_flag={int(full)}"]
-    return args
+    if None in codes or not executable or "hevc_metadata" not in ffmpeg_features(executable, "-bsfs"):
+        return False
+    full = int(profile.get("range") == "pc")
+    stamped = path.with_name("stamped-" + path.name)
+    stamped.unlink(missing_ok=True)
+    try:
+        run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(path),
+             "-map", "0", "-c", "copy", "-bsf:v",
+             f"hevc_metadata=colour_primaries={codes[0]}:transfer_characteristics={codes[1]}:"
+             f"matrix_coefficients={codes[2]}:video_full_range_flag={full}",
+             "-colorspace", profile["space"], "-color_primaries", profile["primaries"],
+             "-color_trc", profile["transfer"], "-color_range", "pc" if full else "tv", str(stamped)])
+    except (OSError, RuntimeError) as error:
+        stamped.unlink(missing_ok=True)
+        progress(f"Could not add the HDR colour tags without re-encoding. {str(error).partition(chr(10))[0]}")
+        return False
+    if not hdr_stream_matches(stamped, profile):
+        stamped.unlink(missing_ok=True)
+        return False
+    stamped.replace(path)
+    return True
 
 
 def hdr_stream_matches(path, profile, codec="hevc"):
@@ -285,7 +313,7 @@ def encode_hdr_amf(command, streams, encoded, progress, acceleration, duration, 
             failures.append(f"{description}: {str(error).partition(chr(10))[0]}")
             progress(f"{description} failed. {failures[-1]}")
             continue
-        if hdr_stream_matches(encoded, profile):
+        if stamp_hevc_colour(encoded, profile, progress):
             return True
         failures.append(f"{description}: the result lost the 10-bit HDR format or colour tags")
         progress(failures[-1])
@@ -2989,6 +3017,8 @@ def _styled_montage_once(segments, staging, output, output_format, mic_mix_track
             else:
                 encode_video(command, streams, working, lambda message: progress(f"{label} · {message}"),
                              acceleration, duration)
+            if hdr_encoder == "amf":
+                stamp_hevc_colour(working, hdr_profile, lambda message: progress(f"{label} · {message}"))
             layout, _ = validate_montage_media(working, 1, duration, **checks)
             if hdr_profile is not None and (layout[0].get("codec_name") !=
                                             ("hevc" if hdr_encoder == "amf" else "h264")
