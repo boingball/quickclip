@@ -174,16 +174,31 @@ def ffmpeg_features(executable, listing):
     return run([executable, "-hide_banner", listing]).decode(errors="replace").split()
 
 
+@lru_cache(maxsize=2)
+def hevc_amf_10bit_available():
+    """Whether this FFmpeg build advertises AMF HEVC with P010 input."""
+    executable = shutil.which("ffmpeg")
+    if executable is None or "hevc_amf" not in ffmpeg_features(executable, "-encoders"):
+        return False
+    try:
+        help_text = run([executable, "-hide_banner", "-h", "encoder=hevc_amf"]).decode(errors="replace")
+    except RuntimeError:
+        return False
+    formats = re.search(r"Supported pixel formats:\s*([^\r\n]+)", help_text)
+    return formats is not None and "p010le" in formats.group(1).split()
+
+
 def resolve_video_acceleration(requested, progress=print):
     if not (requested.encode or requested.decode):
         return requested
     executable = shutil.which("ffmpeg")
     if executable is None:
         raise RuntimeError("Install ffmpeg and add it to PATH.")
-    encode = requested.encode and "h264_amf" in ffmpeg_features(executable, "-encoders")
+    encoders = ffmpeg_features(executable, "-encoders")
+    encode = requested.encode and ("h264_amf" in encoders or hevc_amf_10bit_available())
     decode = requested.decode and "d3d11va" in ffmpeg_features(executable, "-hwaccels")
     if requested.encode and not encode:
-        progress("This FFmpeg build lacks h264_amf. Using CPU encoding.")
+        progress("This FFmpeg build lacks usable Radeon AMF encoding. Using CPU encoding.")
     if requested.decode and not decode:
         progress("This FFmpeg build lacks D3D11VA. Using CPU decoding.")
     return VideoAcceleration(encode, decode)
@@ -1475,7 +1490,8 @@ def export_clip(source, clip, directory, progress=print, *, audio_offset_ms=0,
 
 def encode_video(command, streams, encoded, progress, acceleration, duration):
     radeon = command[:1] + RADEON_DECODE_ARGS + command[1:]
-    if acceleration.encode:
+    h264_amf = acceleration.encode and "h264_amf" in ffmpeg_features(shutil.which("ffmpeg") or "ffmpeg", "-encoders")
+    if h264_amf:
         amf = ["-c:v", "h264_amf", "-pix_fmt:v", "nv12", "-usage:v", "transcoding", "-quality:v", "quality",
                "-rc:v", "cqp", "-qp_i:v", "18", "-qp_p:v", "20", "-qp_b:v", "22"]
         plans = [(radeon, "Radeon decoding and AMF encoding")] if acceleration.decode else []
@@ -1491,6 +1507,8 @@ def encode_video(command, streams, encoded, progress, acceleration, duration):
                 detail = str(error).partition("\n")[0]
                 progress(f"{description} failed. {detail}")
         progress("Using CPU encoding for this clip.")
+    elif acceleration.encode:
+        progress("This FFmpeg build lacks h264_amf. Using CPU encoding for SDR video.")
     if acceleration.decode:
         progress("Trying Radeon decoding with CPU encoding…")
         try:
@@ -2650,8 +2668,25 @@ def montage_transitions(transition, count, seed):
     return [names[index % len(names)] for index in range(count)]
 
 
+class HDRAMFEncodeFailed(RuntimeError):
+    """The entire styled montage must be rerendered with one CPU encoder."""
+
+
 def styled_montage(segments, staging, output, output_format, mic_mix_track, style, progress, acceleration, stop,
                    *, transition_overrides=None, music=None, music_volume=25):
+    try:
+        return _styled_montage_once(segments, staging, output, output_format, mic_mix_track, style,
+                                    progress, acceleration, stop, transition_overrides=transition_overrides,
+                                    music=music, music_volume=music_volume)
+    except HDRAMFEncodeFailed as error:
+        progress(f"Radeon 10-bit HEVC encoding failed ({error}). Retrying all montage pieces on the CPU.")
+        return _styled_montage_once(segments, staging, output, output_format, mic_mix_track, style,
+                                    progress, VideoAcceleration(), stop, transition_overrides=transition_overrides,
+                                    music=music, music_volume=music_volume)
+
+
+def _styled_montage_once(segments, staging, output, output_format, mic_mix_track, style, progress, acceleration, stop,
+                         *, transition_overrides=None, music=None, music_volume=25):
     """Build a montage with transitions, slow motion, vertical framing and a mic mix.
 
     Each clip body and each transition is encoded on its own, then the pieces are joined
@@ -2717,11 +2752,17 @@ def styled_montage(segments, staging, output, output_format, mic_mix_track, styl
         progress(f"Preserving 10-bit HDR ({hdr_profile['transfer']}) in the styled montage.")
         if len(hdr_colours) != len(colour_profiles):
             progress("Converting SDR intro or clips into the montage's HDR colour space.")
-        if acceleration.encode or acceleration.decode:
-            progress("Using CPU decoding and encoding for 10-bit HDR montage pieces.")
+        hdr_encoder = "amf" if acceleration.encode and hevc_amf_10bit_available() else "cpu"
+        if hdr_encoder == "amf":
+            progress("Trying Radeon HEVC Main10 encoding for HDR montage pieces.")
+        else:
+            if acceleration.encode:
+                progress("HEVC AMF with P010 is unavailable; using CPU encoding for HDR.")
             acceleration = VideoAcceleration()
     elif any(item.hdr for item in styled):
         progress("Clips use incompatible colour profiles; tone mapping this montage to SDR.")
+    if hdr_profile is None:
+        hdr_encoder = None
     reference = hdr_colours[0] if hdr_profile is not None else first
     size = VERTICAL_SIZE if style.vertical != "Off" else (max(2, reference["width"] // 2 * 2),
                                                         max(2, reference["height"] // 2 * 2))
@@ -2756,7 +2797,10 @@ def styled_montage(segments, staging, output, output_format, mic_mix_track, styl
     total = sum(item.duration for item in styled) - sum(gaps)
 
     def encode_piece(name, inputs, graph, label, duration):
-        key = montage_cache_key([[path.name for path in inputs], graph, round(duration, 6)])
+        key_settings = [[path.name for path in inputs], graph, round(duration, 6)]
+        if hdr_encoder is not None:
+            key_settings.append(f"hdr-{hdr_encoder}-v1")
+        key = montage_cache_key(key_settings)
         destination = staging / f"styled-{key}-{name}.mkv"
         piece_keys.append(key)
         pieces.append(destination)
@@ -2764,10 +2808,12 @@ def styled_montage(segments, staging, output, output_format, mic_mix_track, styl
         cached = reusable_montage_media(destination, 1, duration, **checks)
         if cached:
             video = cached[0][0]
-            if hdr_profile is None or (video.get("pix_fmt") == "yuv420p10le"
+            if hdr_profile is None or (video.get("codec_name") == ("hevc" if hdr_encoder == "amf" else "h264")
+                                       and video.get("pix_fmt") == "yuv420p10le"
                                        and video.get("color_transfer") == hdr_profile["transfer"]
                                        and video.get("color_primaries") == hdr_profile["primaries"]
-                                       and video.get("color_space") == hdr_profile["space"]):
+                                       and video.get("color_space") == hdr_profile["space"]
+                                       and video.get("color_range") == "tv"):
                 progress(f"{label} · Reusing encoded piece.")
                 return
             destination.unlink()
@@ -2787,20 +2833,44 @@ def styled_montage(segments, staging, output, output_format, mic_mix_track, styl
             streams += ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
                         "-color_range", "tv"]
         else:
-            streams += ["-pix_fmt:v", "yuv420p10le", "-colorspace", hdr_profile["space"],
+            streams += ["-pix_fmt:v", "p010le" if hdr_encoder == "amf" else "yuv420p10le",
+                        "-colorspace", hdr_profile["space"],
                         "-color_primaries", hdr_profile["primaries"], "-color_trc", hdr_profile["transfer"],
                         "-color_range", "tv"]
         try:
-            encode_video(command, streams, working, lambda message: progress(f"{label} · {message}"),
-                         acceleration, duration)
+            if hdr_encoder == "amf":
+                amf = ["-c:v", "hevc_amf", "-profile:v", "main10", "-usage:v", "transcoding",
+                       "-quality:v", "quality", "-rc:v", "cqp", "-qp_i:v", "18", "-qp_p:v", "20"]
+                commands = ([command[:1] + RADEON_DECODE_ARGS + command[1:], command]
+                            if acceleration.decode else [command])
+                for attempt, options in enumerate(commands):
+                    if attempt:
+                        working.unlink(missing_ok=True)
+                    try:
+                        run_export(options + ["-threads:v", "2"] + streams + amf + [str(working)],
+                                   "Radeon HEVC Main10 encoding", lambda message: progress(f"{label} · {message}"),
+                                   duration)
+                        break
+                    except RuntimeError:
+                        if attempt == len(commands) - 1:
+                            raise
+                        progress(f"{label} · Radeon decoding failed; trying CPU decoding with AMF encoding.")
+            else:
+                encode_video(command, streams, working, lambda message: progress(f"{label} · {message}"),
+                             acceleration, duration)
             layout, _ = validate_montage_media(working, 1, duration, **checks)
-            if hdr_profile is not None and (layout[0].get("pix_fmt") != "yuv420p10le"
+            if hdr_profile is not None and (layout[0].get("codec_name") !=
+                                            ("hevc" if hdr_encoder == "amf" else "h264")
+                                            or layout[0].get("pix_fmt") != "yuv420p10le"
                                             or layout[0].get("color_transfer") != hdr_profile["transfer"]
                                             or layout[0].get("color_primaries") != hdr_profile["primaries"]
-                                            or layout[0].get("color_space") != hdr_profile["space"]):
+                                            or layout[0].get("color_space") != hdr_profile["space"]
+                                            or layout[0].get("color_range") != "tv"):
                 raise ValueError(f"The encoder did not retain 10-bit HDR and its colour tags: {layout[0]}.")
         except (OSError, RuntimeError, ValueError) as error:
             working.unlink(missing_ok=True)
+            if hdr_encoder == "amf":
+                raise HDRAMFEncodeFailed(f"{label} · {error}") from error
             raise RuntimeError(f"{label} · {error}") from error
         working.replace(destination)
 
@@ -2844,12 +2914,27 @@ def styled_montage(segments, staging, output, output_format, mic_mix_track, styl
     command = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
                "-f", "concat", "-safe", "0", "-i", str(manifest), "-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy"]
     command += ["-c:a", "aac", "-b:a", "320k", "-movflags", "+faststart"] if output_format == "mp4" else ["-c:a", "copy"]
+    if hdr_encoder == "amf" and output_format == "mp4":
+        command += ["-tag:v", "hvc1"]
     title = "Game + mic" if any(item.mic is not None for item in styled) else "Game"
     for key_name in (("title", "handler_name") if output_format == "mp4" else ("title",)):
         command += ["-metadata:s:a:0", f"{key_name}={title}"]
-    run_export(command + [str(encoded)], "Joining montage", progress, total)
-    validate_montage_media(encoded, 1, total, tolerance=.15 + len(pieces) * .01,
-                           video_frames=round(total * fps))
+    try:
+        run_export(command + [str(encoded)], "Joining montage", progress, total)
+        layout, _ = validate_montage_media(encoded, 1, total, tolerance=.15 + len(pieces) * .01,
+                                           video_frames=round(total * fps))
+        if hdr_encoder == "amf" and (layout[0].get("codec_name") != "hevc"
+                                     or layout[0].get("pix_fmt") != "yuv420p10le"
+                                     or layout[0].get("color_transfer") != hdr_profile["transfer"]
+                                     or layout[0].get("color_primaries") != hdr_profile["primaries"]
+                                     or layout[0].get("color_space") != hdr_profile["space"]
+                                     or layout[0].get("color_range") != "tv"):
+            raise ValueError("Joined Radeon montage lost its 10-bit HDR format or colour tags.")
+    except (OSError, RuntimeError, ValueError) as error:
+        if hdr_encoder == "amf":
+            encoded.unlink(missing_ok=True)
+            raise HDRAMFEncodeFailed(f"Joining montage · {error}") from error
+        raise
     encoded = mix_montage_music(encoded, staging, music, music_volume, output_format, progress, stop)
     destination = publish_export(encoded, output, "kill-montage-vertical" if style.vertical != "Off" else "kill-montage")
     progress(f"Joining montage · 100% · {output_format.upper()} saved")
