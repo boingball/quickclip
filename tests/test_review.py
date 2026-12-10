@@ -49,6 +49,49 @@ class ReviewTests(unittest.TestCase):
             self.assertEqual(SavedScan.load(Path(temp) / "review").rejections[source], {1})
 
 
+class ArrangementTests(unittest.TestCase):
+    def test_montage_arrangement_survives_reopening(self):
+        import desktop
+        with tempfile.TemporaryDirectory() as temp:
+            a, b = Path(temp) / "a.mkv", Path(temp) / "b.mkv"
+            for path in (a, b):
+                path.write_bytes(b"x")
+            first = [clip(0, 7, (4, KILL)), clip(20, 27, (24, VEHICLE))]
+            second = [clip(5, 12, (9, KILL))]
+            saved = SavedScan.create(Path(temp) / "review", a, [a, b], "me", 4, 3, qc.KillFeedOptions())
+            saved.save_result(qc.BatchResult(a, first, [], []))
+            saved.save_result(qc.BatchResult(b, second, [], []))
+
+            class App:
+                clip_key = desktop.Desktop.clip_key
+                save_arrangement = desktop.Desktop.save_arrangement
+                restore_arrangement = desktop.Desktop.restore_arrangement
+
+            app = App()
+            app.saved_scan = saved
+            app.clips = [(a, first[0]), (a, first[1]), (b, second[0])]
+            app.montage_order, app.montage_best = [2, 0, 1], [1]
+            app.montage_transition_overrides, app.montage_edits = {2: "Flash"}, {0: (1.0, 6.0, 0.5)}
+            app.montage_intro = app.montage_music = app.montage_intro_transition = None
+            app.montage_music_volume = 40
+            app.save_arrangement()
+
+            reopened = App()
+            reopened.clips = [(a, first[0]), (a, first[1]), (b, second[0])]
+            reopened.restore_arrangement(SavedScan.load(Path(temp) / "review"))
+            self.assertEqual((reopened.montage_order, reopened.montage_best), ([2, 0, 1], [1]))
+            self.assertEqual(reopened.montage_transition_overrides, {2: "Flash"})
+            self.assertEqual(reopened.montage_edits, {0: (1.0, 6.0, 0.5)})
+            self.assertEqual(reopened.montage_music_volume, 40)
+
+            # Dropping a deleted recording keeps the arrangement of the rest.
+            saved.remove_sources([b])
+            again = App()
+            again.clips = [(a, first[0]), (a, first[1])]
+            again.restore_arrangement(SavedScan.load(Path(temp) / "review"))
+            self.assertEqual(again.montage_order, [0, 1])
+
+
 class DuplicateTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
