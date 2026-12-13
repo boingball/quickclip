@@ -1592,6 +1592,112 @@ def loud_fallback(source, recording, feed, before, after, progress, stop):
                           recording.duration, before, after)
 
 
+# The longest lead-in a stream copy may add before a clip: the distance back to
+# the keyframe it has to start on. Recordings with sparser keyframes are re-encoded.
+KEYFRAME_COPY_LIMIT = 10.0
+
+
+def keyframe_before(source, time):
+    """The time of the last video keyframe at or before `time`, within the copy limit, or None."""
+    try:
+        listing = run(["ffprobe", "-v", "error", "-select_streams", "V:0", "-read_intervals",
+                       f"{max(0, time - KEYFRAME_COPY_LIMIT):.3f}%{time + .05:.3f}",
+                       "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", str(source)])
+    except (OSError, RuntimeError):
+        return None
+    best = None
+    for line in listing.decode(errors="replace").splitlines():
+        parts = line.strip().split(",")
+        if len(parts) < 2 or "K" not in parts[1]:
+            continue
+        try:
+            moment = float(parts[0])
+        except ValueError:
+            continue
+        if time - KEYFRAME_COPY_LIMIT <= moment <= time + .001 and (best is None or moment > best):
+            best = moment
+    return best
+
+
+def keyframe_hashes(path, interval):
+    """(time, MD5) of each video keyframe packet read from `interval` (ffprobe -read_intervals)."""
+    listing = run(["ffprobe", "-v", "error", "-select_streams", "V:0", "-read_intervals", interval,
+                   "-show_data_hash", "MD5", "-show_entries", "packet=pts_time,flags,data_hash",
+                   "-of", "csv=p=0", str(path)])
+    keys = []
+    for line in listing.decode(errors="replace").splitlines():
+        parts = line.strip().split(",")
+        if len(parts) >= 3 and "K" in parts[1]:
+            try:
+                keys.append((float(parts[0]), parts[2]))
+            except ValueError:
+                continue
+    return keys
+
+
+def copy_clip(source, clip, encoded, progress=print, *, audio_offset_ms=0):
+    """Cut a clip without re-encoding its video, starting at a keyframe before it.
+
+    The picture is the recording's own, at full quality, and the cut takes seconds;
+    audio is decoded to FLAC from the same instant. Demuxers do not always seek to
+    the keyframe asked for, so the copy's first keyframe is matched by its data to
+    the recording's keyframes to learn where it really starts.
+    Returns (start, end) in the recording, or None when the clip must be re-encoded.
+    """
+    if audio_offset_ms:
+        return None
+    try:
+        video = json.loads(run(["ffprobe", "-v", "error", "-select_streams", "V:0", "-show_entries",
+                                "stream=has_b_frames", "-of", "json", str(source)]))["streams"][0]
+    except (IndexError, KeyError, OSError, RuntimeError, ValueError):
+        return None
+    if int(video.get("has_b_frames") or 0):
+        # Reordered frames shift a copy's timestamps by their decoding delay, so it would
+        # not line up with the cut. GPU recorders (AMF, NVENC, QuickSync) usually use none.
+        return None
+    keyframe = keyframe_before(source, clip.start)
+    if keyframe is None:
+        return None
+    encoded.unlink(missing_ok=True)
+    command = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", f"{keyframe:.6f}",
+               "-noaccurate_seek", "-i", str(source), "-t", f"{clip.end - keyframe:.6f}",
+               "-map", "0:V:0", "-map", "0:a?", "-map_chapters", "-1", "-c:v", "copy",
+               "-af", "aresample=async=1", *FLAC_ARGS, "-avoid_negative_ts", "make_zero", str(encoded)]
+    try:
+        run_export(command, "Copying the original video", progress, clip.end - keyframe)
+        first = keyframe_hashes(encoded, "%+#1")
+        known = dict((digest, time) for time, digest in
+                     keyframe_hashes(source, f"{max(0, keyframe - KEYFRAME_COPY_LIMIT):.3f}%{keyframe + .05:.3f}"))
+        duration = probe(encoded).duration
+    except (OSError, RuntimeError, ValueError) as error:
+        encoded.unlink(missing_ok=True)
+        progress(f"Copying the original video failed; re-encoding. {str(error).partition(chr(10))[0]}")
+        return None
+    start = known.get(first[0][1]) if first else None
+    if start is None or start > clip.start + .05 or start + duration < clip.end - .2 \
+            or clip.start - start > KEYFRAME_COPY_LIMIT:
+        encoded.unlink(missing_ok=True)
+        progress("The copied video did not line up with the clip; re-encoding it.")
+        return None
+    return start, start + duration
+
+
+def cut_clip(source, clip, directory, progress=print, *, audio_offset_ms=0,
+             acceleration=VideoAcceleration(), copy=True):
+    """Export a clip and return (path, start, end) in the recording. A copied clip
+    starts at the keyframe before clip.start and may run a moment past clip.end."""
+    directory.mkdir(parents=True, exist_ok=True)
+    stem = f"{source.stem}_{round(clip.start * 1000):09d}_{round(clip.end * 1000):09d}"
+    if copy:
+        with tempfile.TemporaryDirectory(prefix=".quickclip-", dir=directory) as temp:
+            encoded = Path(temp) / "clip.mkv"
+            span = copy_clip(source, clip, encoded, progress, audio_offset_ms=audio_offset_ms)
+            if span is not None:
+                return (publish_export(encoded, directory, stem), *span)
+    return export_clip(source, clip, directory, progress, audio_offset_ms=audio_offset_ms,
+                       acceleration=acceleration), clip.start, clip.end
+
+
 def export_clip(source, clip, directory, progress=print, *, audio_offset_ms=0,
                 acceleration=VideoAcceleration()):
     directory.mkdir(parents=True, exist_ok=True)
@@ -1808,8 +1914,8 @@ def export_candidates(result, output, progress, audio_offset_ms, acceleration):
             progress(f"Clip {count}/{len(result.clips)} · {message}")
 
         try:
-            result.exports.append(export_clip(result.source, clip, output, progress=report,
-                                              audio_offset_ms=audio_offset_ms, acceleration=acceleration))
+            result.exports.append(cut_clip(result.source, clip, output, progress=report,
+                                           audio_offset_ms=audio_offset_ms, acceleration=acceleration)[0])
         except (OSError, RuntimeError) as error:
             result.errors.append(f"Clip at {clip.start:.2f}s: {error}")
 
@@ -2312,6 +2418,7 @@ def write_montage(sources, candidates, output, progress=print, *, audio_offset_m
                                 source_stat.st_mtime_ns, clip.start, clip.end, audio_offset_ms]
                 if source_hdr:
                     key_settings.append("hdr-10bit-extract")
+                key_settings.append("keyframe-copy-v1")
                 key = montage_cache_key(key_settings)
                 name = f"segment-{source_index:06d}-{clip_index:06d}"
                 path = staging / f"{name}-{key}.mkv"
@@ -2321,8 +2428,14 @@ def write_montage(sources, candidates, output, progress=print, *, audio_offset_m
                 def report(message):
                     progress(f"{label} · {message}")
 
+                # A copied clip starts at the keyframe before the clip; its span is kept beside it.
+                span_note = path.with_suffix(".span")
                 try:
-                    expected_duration = clip.end - clip.start
+                    try:
+                        cut_start, cut_end = map(float, span_note.read_text(encoding="utf-8").split())
+                    except (OSError, ValueError):
+                        cut_start, cut_end = clip.start, clip.end
+                    expected_duration = cut_end - cut_start
                     timing = {"audio_offset": audio_offset_ms / 1000}
                     cached = reusable_montage_media(path, audio_count, expected_duration, **timing)
                     if cached is not None and not matches_source_hdr(cached[0]):
@@ -2341,16 +2454,40 @@ def write_montage(sources, candidates, output, progress=print, *, audio_offset_m
                     else:
                         report(f"Exporting {clip.start:.2f}–{clip.end:.2f}s")
                         with tempfile.TemporaryDirectory(prefix=".clip-", dir=staging) as scratch:
-                            encoded = export_clip(result.source, clip, Path(scratch), progress=report,
-                                                  audio_offset_ms=audio_offset_ms, acceleration=acceleration)
-                            layout, duration = validate_montage_media(encoded, audio_count, expected_duration, **timing)
+                            encoded, cut_start, cut_end = cut_clip(
+                                result.source, clip, Path(scratch), progress=report,
+                                audio_offset_ms=audio_offset_ms, acceleration=acceleration)
+                            copied = (cut_start, cut_end) != (clip.start, clip.end)
+                            expected_duration = cut_end - cut_start
+                            try:
+                                layout, duration = validate_montage_media(encoded, audio_count, expected_duration,
+                                                                          **timing)
+                            except ValueError as error:
+                                if not copied:
+                                    raise
+                                # The copy did not come out as expected: cut it exactly instead.
+                                report(f"Copied clip failed its check ({error}); re-encoding.")
+                                encoded.unlink(missing_ok=True)
+                                encoded = export_clip(result.source, clip, Path(scratch), progress=report,
+                                                      audio_offset_ms=audio_offset_ms, acceleration=acceleration)
+                                cut_start, cut_end = clip.start, clip.end
+                                expected_duration = cut_end - cut_start
+                                layout, duration = validate_montage_media(encoded, audio_count, expected_duration,
+                                                                          **timing)
                             if not matches_source_hdr(layout):
                                 raise ValueError("The extracted clip lost its HDR colour tags or 10-bit depth.")
                             encoded.replace(path)
+                            if (cut_start, cut_end) != (clip.start, clip.end):
+                                span_note.write_text(f"{cut_start!r} {cut_end!r}", encoding="utf-8")
+                            else:
+                                span_note.unlink(missing_ok=True)
                 except (OSError, RuntimeError, ValueError) as error:
                     result.errors.append(f"{label} · Extracting intermediate · {error}")
                     continue
                 result.exports.append(path)
+                if (cut_start, cut_end) != (clip.start, clip.end):
+                    # Kill times are measured from the clip start, so it moves to the keyframe.
+                    clip = Clip(cut_start, cut_end, clip.reasons, clip.cues)
                 segments.append(MontageSegment(path, layout, duration, result, clip,
                                                speeds[result_index] if speeds is not None else 1.0))
         check_montage_pause(stop)
@@ -3397,8 +3534,8 @@ def main():
         for clip in clips:
             print(f"{clip.start:.2f}–{clip.end:.2f}s  {', '.join(clip.reasons)}")
             if args.output is not None:
-                print(export_clip(args.recording, clip, args.output, audio_offset_ms=args.audio_offset_ms,
-                                  acceleration=acceleration))
+                print(cut_clip(args.recording, clip, args.output, audio_offset_ms=args.audio_offset_ms,
+                               acceleration=acceleration)[0])
         print(f"{len(clips)} highlight candidate(s).")
     except (OSError, RuntimeError, ValueError, re.error) as error:
         parser.exit(1, f"QuickClip: {error}\n")

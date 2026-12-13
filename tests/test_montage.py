@@ -349,6 +349,74 @@ class MontageTests(unittest.TestCase):
         self.assertEqual(len(qc.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
                                      "packet=size", "-of", "csv=p=0", str(plain)]).split()), len(packets.split()))
 
+    def gpu_style_recording(self, name, *, hdr=False):
+        """A recording like a GPU recorder's: no B-frames, a keyframe every second."""
+        path = self.root / name
+        if not path.exists():
+            command = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x96:r=30:d=6",
+                       "-f", "lavfi", "-i", "sine=f=440:r=48000:d=6", "-map", "0:v", "-map", "1:a",
+                       "-metadata:s:a:0", "title=Game"]
+            if hdr:
+                command += ["-vf", "setparams=range=limited:color_primaries=bt2020:color_trc=arib-std-b67:"
+                                   "colorspace=bt2020nc",
+                            "-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-preset", "ultrafast",
+                            "-x265-params", "log-level=error:pools=1:frame-threads=1:bframes=0:keyint=30:min-keyint=30:"
+                                            "colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc"]
+            else:
+                command += ["-c:v", "libx264", "-bf", "0", "-g", "30", "-pix_fmt", "yuv420p"]
+            qc.run(command + ["-c:a", "pcm_s16le", str(path)])
+        return path
+
+    def test_clip_is_copied_from_the_keyframe_before_it(self):
+        source = self.gpu_style_recording("GPU replay.mkv")
+        commands = []
+        original = qc.run_export
+
+        def watch(command, description, progress, duration=None):
+            commands.append(command)
+            return original(command, description, progress, duration)
+
+        with patch.object(qc, "run_export", side_effect=watch):
+            path, start, end = qc.cut_clip(source, qc.Clip(2.4, 4.2, ()), self.root / "copied", quiet)
+        self.assertEqual(start, 2.0)
+        self.assertGreaterEqual(end, 4.2 - .05)
+        self.assertEqual(len(commands), 1)
+        self.assertIn("copy", commands[0])
+        self.assertNotIn("libx264", commands[0])
+        # The copied pictures are the recording's own packets, byte for byte.
+        copied = [digest for _, digest in qc.keyframe_hashes(path, "%+#1")]
+        original_keys = dict((time, digest) for time, digest in qc.keyframe_hashes(source, "1.9%2.1"))
+        self.assertEqual(copied, [original_keys[2.0]])
+
+    def test_b_frame_recordings_are_re_encoded_exactly(self):
+        path, start, end = qc.cut_clip(self.b, qc.Clip(.6, 2.2, ()), self.root / "b-frames", quiet)
+        self.assertEqual((start, end), (.6, 2.2))
+
+    def test_copied_hdr_clips_make_a_styled_and_a_plain_montage(self):
+        if "libx265" not in qc.ffmpeg_features("ffmpeg", "-encoders"):
+            self.skipTest("libx265 is needed to make an HEVC HDR recording")
+        source = self.gpu_style_recording("GPU HDR replay.mkv", hdr=True)
+        clips = [qc.BatchResult(source, [qc.Clip(1.3, 3.0, (), ((2.2, "Kill feed"),))], [], []),
+                 qc.BatchResult(source, [qc.Clip(3.6, 5.2, (), ((4.4, "Kill feed"),))], [], [])]
+        original = qc.run_export
+        for style in (qc.MontageStyle(), qc.MontageStyle(transition="Flash")):
+            copies = []
+
+            def watch(command, description, progress, duration=None):
+                if "Copying" in description:
+                    copies.append(command[command.index("-ss") + 1])
+                return original(command, description, progress, duration)
+
+            with patch.object(qc, "run_export", side_effect=watch):
+                results, montage = qc.write_montage([source], clips, self.root / f"copied HDR {style.transition}",
+                                                    quiet, ordered=True, style=style)
+            self.assertEqual([result.errors for result in results], [[], []])
+            video = qc.montage_segment_info(montage)[0][0]
+            self.assertEqual((video["pix_fmt"], video["color_transfer"], video["color_primaries"]),
+                             ("yuv420p10le", "arib-std-b67", "bt2020"))
+            # Both clips are copied from their keyframes, a little before the cut.
+            self.assertEqual([float(start) for start in copies], [1.0, 3.0])
+
     def test_partial_hdr_tags_are_completed_for_the_radeon(self):
         self.assertEqual(qc.hdr_colour_profile({"color_transfer": "smpte2084"}),
                          {"transfer": "smpte2084", "primaries": "bt2020", "space": "bt2020nc", "range": "tv"})
